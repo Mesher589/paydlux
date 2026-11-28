@@ -1,5 +1,7 @@
 # Paydlux — spend-limited payments for AI agents
 
+[![Paydlux MCP server](https://mcprush.com/badge/mesher589/paydlux-mcp/card.svg)](https://mcprush.com/to/mesher589/paydlux-mcp?ref=badge)
+
 AI agents are starting to buy things (APIs, data, compute) over HTTP with
 stablecoin payments ([x402](https://x402.org)). Today an agent gets a raw
 crypto wallet: **no spending cap, no human approval, no refund path** — and
