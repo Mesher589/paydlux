@@ -9,6 +9,11 @@ real money has already been drained this way.
 
 Paydlux puts the guardrails **on the ledger** instead of in your code.
 
+In plain words: it is a payment app for AI agents where the spending limits are
+part of the bank ledger itself, not a promise inside the app — a runaway or
+hijacked agent *physically* cannot exceed them, and money is held until the
+thing you bought provably arrives.
+
 **Homepage: [paydlux.com](https://paydlux.com)** — product, pricing and the
 live demo. Source: this repo. Docs and setup: below.
 
@@ -194,14 +199,14 @@ npx tsx phone-app/desk-app-check.ts  # 57 checks: the real app over real HTTP, e
 ```
 
 The seller builds the payment and signs it with their own half. The human opens
-one link — `/phone/?k=...` — and the approver app in `phone-app/` shows them the
-`https://desk.paydlux.com/phone/` link opens an installable app: it has a manifest
-and icons, so a phone can put it on the home screen and it runs full-screen. The
-shell (html, js, icons) is public because it holds no secret and no payment data
-and must load before the key does; every route that returns data or moves money
-(`/queue`, `/challenge`, `/approve`, `/signed`, `/deny`) still answers 403 without
-the portal key.
-amount, the token, the payee and the deadline, then signs on the device.
+one link — `https://desk.paydlux.com/phone/`, the key arriving in a cookie
+rather than the URL — and the approver app shows them the amount, the token,
+the payee and the deadline, then signs on the device. The page has a manifest
+and icons, so a phone can put it on the home screen and it runs full-screen.
+The shell (html, js, icons) is public because it holds no secret and no payment
+data and must load before the key does; every route that returns data or moves
+money (`/queue`, `/challenge`, `/approve`, `/signed`, `/deny`) still answers 403
+without the portal key.
 
 The app is three static files with no dependencies and no build step. It carries
 its own Stellar transaction decoder (`phone-app/xdr.js`) rather than the SDK, and
@@ -467,14 +472,14 @@ command printed in `--help` that is not actually dispatched fails the build.
 
 Circle issues USDC natively on Stellar — not wrapped, not bridged. `vault.ts`
 pins the issuer (`GA5ZSEJY…KZVN` on public, `GBBD47IF…FLA5` on testnet) and
-rejects any other token that calls itself USDC. The vault's USDC trustline is
-verified on testnet. Settlement fee is 0.00001 XLM.
+rejects any other token that calls itself USDC. USDC trustlines are verified on
+testnet **and** on the live mainnet vault. Settlement fee is 0.00001 XLM.
 
 ## The EVM path (research, kept for the deeper feature set)
 
 `contracts/` + `sdk/` are the earlier Base Sepolia work: a Solidity vault with
 escrow, proof-of-delivery receipts, session keys and Merkle-batched settlement
-(~$0.00005/payment). 61 contract tests pass, including 4×512-run fuzz suites
+(~$0.00005/payment). 185 contract tests pass, including 4×512-run fuzz suites
 over the core invariants.
 
 ```
@@ -494,9 +499,21 @@ cd ../sdk && node demo.ts
 
 ## Status
 
-Working prototype on **Stellar testnet**, end to end, verified by `stellar/demo.ts`.
-The EVM contracts are tested but **not audited**. Nothing here has run with
-real funds. Do not use it with real funds.
+**Live on Stellar mainnet:** [check.paydlux.com](https://check.paydlux.com) — the
+metered 402-endpoint checker, 0.08 XLM per check, billed through its own 402
+door, settled to a 2-of-2 mainnet vault. The npm package
+([`@paydlux/agent`](https://www.npmjs.com/package/@paydlux/agent)) is the same
+code paths.
+
+**Testnet, end to end:** the full buyer–seller flow — desk, phone approval,
+escrow — demonstrated and verified by `stellar/demo.ts` (17 live checks) and
+the suites named above. Self-hosting that flow with real funds works the same
+way on mainnet but is still pre-launch polish, so treat your own mainnet use as
+production-grade only after walking through `stellar/tls-check.ts`.
+
+The EVM contracts are tested but **not audited**; no EVM deployment holds funds.
+Security reports are handled fix-first and published in
+[SECURITY.md](SECURITY.md).
 
 ## Economics
 
