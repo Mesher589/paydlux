@@ -3,6 +3,7 @@
 // ledger with real signed XLM. Run: npx tsx stellar/check-check.ts
 import { Keypair, Account, Asset, Memo, Operation, TransactionBuilder, Networks } from "@stellar/stellar-sdk";
 import http from "node:http";
+import fs from "node:fs";
 import { startCheck, type CheckConfig } from "./check.js";
 import type { Transport } from "./endpoint-probe.js";
 
@@ -14,10 +15,10 @@ const PAYEE = "GPAYEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA";
 const PRICE = "0.1";
 const PORT = 4126;
 // node:http lets us pin the Host header to the public hostname; undici fetch forbids it.
-function api(path: string, init?: { method?: string; body?: string }, host = HOST): Promise<{ status: number; json: any; headers: http.IncomingHttpHeaders }> {
+function api(path: string, init?: { method?: string; body?: string; headers?: Record<string, string> }, host = HOST): Promise<{ status: number; json: any; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: "127.0.0.1", port: PORT, path, method: init?.method ?? "GET",
-      headers: { host, "content-type": "application/json", ...(init?.body ? { "content-length": Buffer.byteLength(init.body) } : {}) } },
+      headers: { host, "content-type": "application/json", ...(init?.headers ?? {}), ...(init?.body ? { "content-length": Buffer.byteLength(init.body) } : {}) } },
       (res) => {
         let raw = "";
         res.on("data", (c) => (raw += c));
@@ -69,9 +70,13 @@ const main = async () => {
   let scenario = "ok";
   const dyn = async (url: string) => ledgerStub(scenario as any).fetchJson(url);
   let probe402 = stubProbe(402, { "x-payment": PAYJSON });
+  // free tier tuned small so the 429 gate is testable; the funnel file is a
+  // scratch path — the suite must prove persistence survives a restart.
+  const FUNNEL_FILE = process.env.TMPDIR ? process.env.TMPDIR + "paydlux-funnel-test.json" : "/tmp/paydlux-funnel-test.json";
+  try { fs.rmSync(FUNNEL_FILE, { force: true }); } catch {}
   const srv = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE, fetchJson: dyn,
     probeResolve: async () => ["93.184.216.34"], // example.com's old public IP — keeps happy path off real DNS
-    probeTransport: (o) => probe402(o) });
+    probeTransport: (o) => probe402(o), funnelFile: FUNNEL_FILE, freePerIpPerDay: 3, freeGlobalPerDay: 100 });
   await srv.listen(PORT);
 
   console.log("http surface:");
@@ -155,6 +160,47 @@ const main = async () => {
     const j: any = r.json;
     ok(r.status === 200 && j.data.report.verdict === "REFUSED" && j.data.report.security.privateTargetRefused === true,
       "private target → report says REFUSED, never probed");
+  }
+
+  console.log("free tier + funnel counters:");
+  {
+    const FREE = (ip: string) => api("/free", { method: "POST", body: JSON.stringify({ url: "https://probe-target.example/api" }), headers: { "x-forwarded-for": ip } });
+    const g = await api("/free", {}, HOST);
+    ok(g.status === 400, "GET /free → 400 (POST only)");
+    const bad = await api("/free", { method: "POST", body: "{}", headers: { "x-forwarded-for": "8.8.8.1" } });
+    ok(bad.status === 400, "POST /free without url → 400");
+    const before = await api("/stats");
+    ok(before.status === 200 && before.json?.paid?.orders_opened >= 1, "/stats answers aggregate counters");
+
+    probe402 = stubProbe(402, { "x-payment": PAYJSON });
+    const f1 = await FREE("8.8.8.2");
+    ok(f1.status === 200 && f1.json?.data?.report?.verdict === "PAYABLE" && f1.json?.data?.tier === "free-quick",
+      "free POST → quick PAYABLE verdict");
+    ok(!f1.json?.proof && !f1.json?.receipt, "free verdict carries NO proof/receipt — that is the paid product");
+    ok(probe402.calls === 1, "free tier runs the probe exactly once");
+    await FREE("8.8.8.2"); await FREE("8.8.8.2");
+    const over = await FREE("8.8.8.2");
+    ok(over.status === 429 && over.json?.error === "free_limit_exceeded", "4th free call from same IP → 429");
+    const other = await FREE("8.8.8.3");
+    ok(other.status === 200, "different IP unaffected by that IP's cap");
+
+    // stats must move exactly as this block behaved
+    const after = await api("/stats");
+    ok((after.json as any).free_reports_delivered === (before.json as any).free_reports_delivered + 4,
+      "stats: free delivered counts 4 verdicts (blocked one excluded)");
+    ok((after.json as any).free_refused_limit === (before.json as any).free_refused_limit + 1, "stats: 429 counted");
+    const issuedBefore = (before.json as any).paid.orders_opened, delivBefore = (before.json as any).paid.reports_delivered;
+    await order(srv);
+    const after2 = await api("/stats");
+    ok((after2.json as any).paid.orders_opened === issuedBefore + 1 && (after2.json as any).paid.reports_delivered === delivBefore,
+      "stats: issuing an order moves orders_opened, not reports_delivered");
+
+    // persistence: what is in RAM must be what is on disk (restart-proof counters)
+    const onDisk = JSON.parse(fs.readFileSync(FUNNEL_FILE, "utf8"));
+    ok(onDisk.issued === srv.funnel.issued && onDisk.free === srv.funnel.free && onDisk.delivered === srv.funnel.delivered,
+      "funnel file on disk matches live counters (survives restart)");
+    const r = await api("/");
+    ok(String(r.json?.free).includes("/free"), "GET / 402 advertises the free path");
   }
 
   console.log("LIVE loop against the real testnet ledger:");

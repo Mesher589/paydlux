@@ -36,3 +36,6 @@ tmp/
 
 # local agent guardrail file — not repo content
 .hermes.md
+
+# runtime funnel counters + service logs — never public
+logs/

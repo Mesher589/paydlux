@@ -6,9 +6,15 @@
 //   OrderBook + verifyIncomingPayment (receive.ts) — the ledger is the only witness
 //   probeEndpoint (endpoint-probe.ts)             — refuses what it cannot fully read
 //
-// The probe runs AFTER payment is verified — a free probe would turn this
-// service into a free scanner, which is exactly the abuse the probe prevents.
+// The PROBE has always run after payment, and that stays true for the paid
+// proof path. The free quick verdict (POST /free, 2026-11-30) is the deliberate
+// exception: it turns a $0.07-lifetime paywall into a lead magnet, and the
+// free-scanner abuse is bounded instead — hard per-IP and global daily caps,
+// plus the verdict carries no receipt/proof, so the paid check remains the
+// product (ledger-verifiable proof, x402 payment response).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { OrderBook, verifyIncomingPayment, type Network } from "./receive.js";
 import { probeEndpoint, type Resolver, type Transport } from "./endpoint-probe.js";
@@ -24,16 +30,62 @@ export type CheckConfig = {
   fetchJson?: FetchJson;                // ledger seam for tests
   probeResolve?: Resolver;              // DNS seam
   probeTransport?: Transport;           // probe network seam
+  funnelFile?: string;                  // where funnel counters persist (default: memory only)
+  freePerIpPerDay?: number;             // 0 disables the free tier entirely
+  freeGlobalPerDay?: number;
 };
 
-type Pending = { url: string; claim: string; createdAt: number };
+type Pending = { url: string; claim: string; createdAt: number; delivered?: boolean };
+
+// Funnel counters: opened vs paid vs free vs expired-abandoned. Persisted so
+// a restart never erases the day's evidence of where the funnel leaks.
+type FunnelState = {
+  issued: number; delivered: number; free: number; freeBlocked: number; expired: number;
+  day: string; freeToday: number; freeByIp: Record<string, number>;
+};
+const FUNNEL_ZERO: Omit<FunnelState, "day"> = {
+  issued: 0, delivered: 0, free: 0, freeBlocked: 0, expired: 0, freeToday: 0, freeByIp: {},
+};
+const utcDay = () => new Date().toISOString().slice(0, 10);
+function loadFunnel(file?: string): FunnelState {
+  const fresh: FunnelState = { ...FUNNEL_ZERO, day: utcDay() };
+  if (!file || !existsSync(file)) return fresh;
+  try {
+    const j = JSON.parse(readFileSync(file, "utf8"));
+    if (typeof j !== "object" || j === null) return fresh;
+    return { ...fresh, ...j, freeByIp: typeof j.freeByIp === "object" && j.freeByIp ? j.freeByIp : {} };
+  } catch { return fresh; }
+}
 
 export function startCheck(cfg: CheckConfig) {
   const book = new OrderBook(3600);
   const pending = new Map<string, Pending>();
+  const funnel = loadFunnel(cfg.funnelFile);
+  const freeIpCap = cfg.freePerIpPerDay ?? 5;
+  const freeGlobalCap = cfg.freeGlobalPerDay ?? 500;
+  const saveFunnel = () => {
+    if (!cfg.funnelFile) return;
+    try {
+      if (path.dirname(cfg.funnelFile)) mkdirSync(path.dirname(cfg.funnelFile), { recursive: true });
+      writeFileSync(cfg.funnelFile, JSON.stringify(funnel));
+    } catch { /* counters are diagnostics; a broken file must never take the API down */ }
+  };
+  const rollDay = () => {
+    const d = utcDay();
+    if (funnel.day !== d) { funnel.day = d; funnel.freeToday = 0; funnel.freeByIp = {}; saveFunnel(); }
+  };
+  // Bound to 127.0.0.1: the Cloudflare tunnel is the only writer of
+  // x-forwarded-for, so behind this socket the header is the client's real IP.
+  const clientIp = (req: IncomingMessage) =>
+    String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim() || req.socket.remoteAddress || "unknown";
   const sweepPending = () => {
     const cut = Date.now() - 3600_000;
-    for (const [id, p] of pending) if (p.createdAt < cut) pending.delete(id);
+    for (const [id, p] of pending) {
+      if (p.createdAt < cut) {
+        pending.delete(id);
+        if (!p.delivered) { funnel.expired++; saveFunnel(); }
+      }
+    }
   };
 
   // Delivery of a paid report is bound to a claim secret that ONLY appears
@@ -72,6 +124,54 @@ export function startCheck(cfg: CheckConfig) {
     const url = new URL(req.url ?? "/", `http://${cfg.hostname}`);
     const p = url.pathname;
     if (p === "/terms") { send(200, terms()); return; }
+    // Funnel counters, public and aggregate-only (no IPs, no URLs): the ONE
+    // place we can see "orders opened but never paid" instead of guessing.
+    if (p === "/stats") {
+      rollDay();
+      send(200, {
+        service: "paydlux check", price: cfg.price + " XLM on stellar:" + cfg.network,
+        free: { per_ip_per_day: freeIpCap, global_per_day: freeGlobalCap, used_today: funnel.freeToday },
+        paid: { orders_opened: funnel.issued, reports_delivered: funnel.delivered, expired_unpaid: funnel.expired },
+        free_reports_delivered: funnel.free, free_refused_limit: funnel.freeBlocked,
+        docs: "https://paydlux.com/check/",
+      });
+      return;
+    }
+    // The lead magnet: a quick verdict, free, rate-limited per IP. No claim,
+    // no receipt, no ledger proof — that is what the paid path sells.
+    if (p === "/free") {
+      if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /free with {"url": "https://…"}' }); return; }
+      let raw = "";
+      for await (const c of req) { raw += c; if (raw.length > 16_000) break; }
+      let body: any = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+      if (typeof body?.url !== "string" || body.url.length > 2048) {
+        send(400, { error: "bad_request", hint: 'POST /free with {"url": "https://…"}' }); return;
+      }
+      rollDay();
+      if (freeIpCap > 0) {
+        const ip = clientIp(req);
+        if ((funnel.freeByIp[ip] ?? 0) >= freeIpCap || funnel.freeToday >= freeGlobalCap) {
+          funnel.freeBlocked++; saveFunnel();
+          send(429, {
+            error: "free_limit_exceeded", limit: `${freeIpCap} per IP per day`,
+            buy: `POST /check {"url":"${body.url}"} pays ${cfg.price} XLM for a ledger-proven report`,
+          });
+          return;
+        }
+        const report = await probeEndpoint(body.url, { resolve: cfg.probeResolve, transport: cfg.probeTransport });
+        funnel.free++; funnel.freeToday++; funnel.freeByIp[ip] = (funnel.freeByIp[ip] ?? 0) + 1;
+        saveFunnel();
+        send(200, {
+          data: { checked: body.url, report, tier: "free-quick" },
+          note: "quick verdict — the paid check adds the ledger-verified receipt and an x402 payment response",
+          buy: "POST /check {\"url\":…}",
+        });
+        return;
+      }
+      send(429, { error: "free_tier_disabled", buy: "POST /check {\"url\":…}" });
+      return;
+    }
     // A metered service whose front door answers 404 fails the one test the
     // x402 world runs on it: GET / must say Payment Required. This 402 is
     // self-describing (how to buy, what it costs) without issuing an order —
@@ -80,6 +180,7 @@ export function startCheck(cfg: CheckConfig) {
       send(402, {
         error: "payment_required",
         service: "paydlux check — read a 402 endpoint's terms before your agent pays it",
+        free: 'quick verdict, no payment: POST /free {"url":"https://target"} (5 per IP per day)',
         how: 'POST /check {"url":"https://target"} to open an order, pay the terms it returns, then GET /check?order=ID&tx=HASH&claim=CLAIM (claim came from the 402 response)',
         price: cfg.price + " XLM (native) on stellar:public",
         docs: "https://paydlux.com/check/",
@@ -123,6 +224,9 @@ export function startCheck(cfg: CheckConfig) {
       if (!v.ok) { send(202, { error: "not_paid_yet", reason: v.reason, order: order.id, memo: order.memo }); return; }
 
       book.markSpent(tx, order.id);
+      funnel.delivered++;
+      if (pend) pend.delivered = true;
+      saveFunnel();
       // The pending entry (and its claim) deliberately survives delivery so a
       // retry with the same claim gets a clean 409, not a confusing 403; the
       // hourly sweep removes it.
@@ -157,12 +261,13 @@ export function startCheck(cfg: CheckConfig) {
     const order = book.issue(cfg.price, { code: "XLM" }, body.vault ? String(body.vault) : undefined);
     const claimSecret = randomBytes(12).toString("hex");
     pending.set(order.id, { url: body.url, claim: claimSecret, createdAt: Date.now() });
+    funnel.issued++; saveFunnel();
     const t = terms(order, claimSecret);
     send(402, { error: "payment_required", ...t }, { "x-payment": JSON.stringify(t) });
   });
 
   return {
-    server, book, pending,
+    server, book, pending, funnel,
     listen: (port: number) => new Promise<void>((r) => server.listen(port, "127.0.0.1", () => r())),
   };
 }

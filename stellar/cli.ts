@@ -1632,6 +1632,9 @@ async function check() {
       report of what a stranger's 402 endpoint demands BEFORE you pay it.
 
       --price N  what one check costs, in XLM (default 0.08)
+      --free-limit N  free quick verdicts per IP per day (default 5; 0 turns
+                 the free tier off). The free tier has no receipt/proof —
+                 paying is what gets the ledger-verifiable report.
       --tls      required in practice: TLS terminates at the Cloudflare tunnel
       --port N   local port (default ${CHECK_PORT}); the public name is
                  ${CHECK_HOST}, routed by the tunnel.`);
@@ -1665,7 +1668,13 @@ async function check() {
       + `  nothing and https://${CHECK_HOST} returns 502 with no error here.`);
   }
 
-  const svc = startCheck({ hostname: CHECK_HOST, payee: vaultAddress, network, price });
+  const freeLimit = Number(arg("free-limit") ?? 5);
+  if (!Number.isInteger(freeLimit) || freeLimit < 0 || freeLimit > 1000) bad("--free-limit must be a whole number 0..1000");
+  const svc = startCheck({
+    hostname: CHECK_HOST, payee: vaultAddress, network, price,
+    funnelFile: process.env.PAYDLUX_CHECK_FUNNEL ?? "logs/check-funnel.json",
+    freePerIpPerDay: freeLimit,
+  });
   await svc.listen(cPort);
 
   const live = tls ? await tunnelLive(CHECK_HOST, 12) : false;
