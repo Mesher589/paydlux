@@ -20,6 +20,20 @@ import { OrderBook, verifyIncomingPayment, type Network } from "./receive.js";
 import { probeEndpoint, type Resolver, type Transport } from "./endpoint-probe.js";
 import { createDoorHandler, type DoorConfig } from "./door.js";
 
+// Waitlist capture for products that don't exist yet (/fixes/). The endpoint's
+// whole job: validate an email, store it with its topic, never spam it. Same
+// server so a landing page and its form can never drift to different hosts.
+// Lives next to the funnel file so tests (and staging) point both at scratch.
+function waitlistPathFor(funnelFile?: string): string {
+  return path.join(path.dirname(path.resolve(funnelFile ?? "logs/check-funnel.json")), "waitlist.json");
+}
+function loadWaitlist(path: string): { email: string; topic: string; at: string }[] {
+  try {
+    const j = JSON.parse(readFileSync(path, "utf8"));
+    return Array.isArray(j) ? j : [];
+  } catch { return []; }
+}
+
 export const CHECK_PORT = 4026;
 export const CHECK_HOST = "check.paydlux.com";
 type FetchJson = (url: string) => Promise<{ status: number; body: any } | null>; // same seam shape as receive.ts
@@ -63,6 +77,7 @@ export function startCheck(cfg: CheckConfig) {
   const book = new OrderBook(3600);
   const pending = new Map<string, Pending>();
   const funnel = loadFunnel(cfg.funnelFile);
+  const waitlistFile = waitlistPathFor(cfg.funnelFile);
   const freeIpCap = cfg.freePerIpPerDay ?? 5;
   const freeGlobalCap = cfg.freeGlobalPerDay ?? 500;
   const saveFunnel = () => {
@@ -138,6 +153,7 @@ export function startCheck(cfg: CheckConfig) {
         paid: { orders_opened: funnel.issued, reports_delivered: funnel.delivered, expired_unpaid: funnel.expired },
         free_reports_delivered: funnel.free, free_refused_limit: funnel.freeBlocked,
         ...(door ? { subscriptions: door.summary() } : {}),
+        waitlist_signups: loadWaitlist(waitlistFile).length,
         docs: "https://paydlux.com/check/",
       });
       return;
@@ -194,6 +210,26 @@ export function startCheck(cfg: CheckConfig) {
       return;
     }
     if (p !== "/check") {
+      if (p === "/waitlist") {
+        const cors = { "access-control-allow-origin": "https://paydlux.com" };
+        if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /waitlist {"email":"…","topic":"fixes"}' }, cors); return; }
+        let raw = "";
+        for await (const c of req) { raw += c; if (raw.length > 4000) break; }
+        let body: any = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+        const email = String(body?.email ?? "").trim().toLowerCase();
+        const topic = String(body?.topic ?? "").slice(0, 40) || "general";
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { send(400, { error: "bad_request", hint: "a valid email is required" }, cors); return; }
+        const list = loadWaitlist(waitlistFile);
+        if (list.length >= 5000) { send(503, { error: "waitlist_full" }, cors); return; }
+        const known = list.some((w) => w.email === email && w.topic === topic);
+        if (!known) {
+          list.push({ email, topic, at: new Date().toISOString() });
+          try { if (path.dirname(waitlistFile)) mkdirSync(path.dirname(waitlistFile), { recursive: true }); writeFileSync(waitlistFile, JSON.stringify(list)); } catch { /* best effort */ }
+        }
+        send(200, { ok: true, count: list.length, note: known ? "already on this list" : `you are #${list.length} for "${topic}"` }, cors);
+        return;
+      }
       // Door subscriptions ride this server: same TLS, same vault, same
       // primitives — one more product without a second service to babysit.
       if (door && (p === "/door" || p === "/door/status")) {

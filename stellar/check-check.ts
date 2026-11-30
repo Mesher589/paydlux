@@ -75,7 +75,7 @@ const main = async () => {
   // scratch path — the suite must prove persistence survives a restart.
   const FUNNEL_FILE = process.env.TMPDIR ? process.env.TMPDIR + "paydlux-funnel-test.json" : "/tmp/paydlux-funnel-test.json";
   const DOOR_FILE = FUNNEL_FILE.replace("funnel", "door-subs");
-  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); } catch {}
+  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "waitlist.json"), { force: true }); } catch {}
   const srv = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE, fetchJson: dyn,
     probeResolve: async () => ["93.184.216.34"], // example.com's old public IP — keeps happy path off real DNS
     probeTransport: (o) => probe402(o), funnelFile: FUNNEL_FILE, freePerIpPerDay: 3, freeGlobalPerDay: 100,
@@ -241,6 +241,18 @@ const main = async () => {
     const statsDoor: any = (await api("/stats")).json;
     ok(statsDoor?.subscriptions?.active_subscriptions === 2 && statsDoor.subscriptions.launch_slots === 2, "/stats now also shows the subscription line");
     currentAmount = PRICE;
+
+    // waitlist capture (the /fixes/ demand test) — file lives next to FUNNEL_FILE
+    const wl1 = await api("/waitlist", { method: "POST", body: JSON.stringify({ email: "Dev@Example.com ", topic: "fixes" }) });
+    ok(wl1.status === 200 && wl1.json?.ok === true && wl1.json.count === 1, "waitlist signup accepted, email normalized");
+    const wl2 = await api("/waitlist", { method: "POST", body: JSON.stringify({ email: "dev@example.com", topic: "fixes" }) });
+    ok(wl2.json?.note === "already on this list" && wl2.json.count === 1, "duplicate signup does not double-count");
+    const wl3 = await api("/waitlist", { method: "POST", body: JSON.stringify({ email: "nope", topic: "fixes" }) });
+    ok(wl3.status === 400, "waitlist refuses a malformed email");
+    const statsWl: any = (await api("/stats")).json;
+    ok(statsWl?.waitlist_signups === 1, "/stats shows the waitlist count");
+    const wlRaw = await api("/waitlist", { method: "POST", body: "{}", headers: { origin: "https://paydlux.com" } });
+    ok(wlRaw.headers["access-control-allow-origin"] === "https://paydlux.com", "waitlist responses carry the page-origin CORS header");
   }
 
   console.log("LIVE loop against the real testnet ledger:");
