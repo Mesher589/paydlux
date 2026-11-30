@@ -602,7 +602,11 @@ export class Gateway {
     // Hand the server back. Returning void meant a started gateway could never
     // be stopped, which left tests holding ports and a seller with no clean way
     // to change a route without killing the process.
-    return new Promise<Server>((resolve) => srv.listen(port, () => resolve(srv)));
+    // Bind loopback only. The tunnel/cloudflared connects from this machine,
+    // so a public interface adds nothing — but a LAN neighbour reaching the
+    // gateway directly would bypass every edge protection (rate limits, bot
+    // rules, the Host pin). Same contract the desk listener already honours.
+    return new Promise<Server>((resolve) => srv.listen(port, "127.0.0.1", () => resolve(srv)));
   }
 }
 
