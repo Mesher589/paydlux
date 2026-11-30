@@ -18,6 +18,7 @@ import path from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { OrderBook, verifyIncomingPayment, type Network } from "./receive.js";
 import { probeEndpoint, type Resolver, type Transport } from "./endpoint-probe.js";
+import { createDoorHandler, type DoorConfig } from "./door.js";
 
 export const CHECK_PORT = 4026;
 export const CHECK_HOST = "check.paydlux.com";
@@ -33,6 +34,7 @@ export type CheckConfig = {
   funnelFile?: string;                  // where funnel counters persist (default: memory only)
   freePerIpPerDay?: number;             // 0 disables the free tier entirely
   freeGlobalPerDay?: number;
+  door?: DoorConfig;                    // when set, /door and /door/status answer on this server
 };
 
 type Pending = { url: string; claim: string; createdAt: number; delivered?: boolean };
@@ -105,6 +107,8 @@ export function startCheck(cfg: CheckConfig) {
     note: "is endpoint safe before your agent pays it; verified on the ledger",
   });
 
+  const door = cfg.door ? createDoorHandler({ ...cfg.door, network: cfg.network }) : null;
+
   const server = createServer(async (req, res) => {
     // The tunnel forwards plain HTTP too. Order+memo over http are stealable
     // — a watcher could pay for YOUR order and collect the report — so any
@@ -133,6 +137,7 @@ export function startCheck(cfg: CheckConfig) {
         free: { per_ip_per_day: freeIpCap, global_per_day: freeGlobalCap, used_today: funnel.freeToday },
         paid: { orders_opened: funnel.issued, reports_delivered: funnel.delivered, expired_unpaid: funnel.expired },
         free_reports_delivered: funnel.free, free_refused_limit: funnel.freeBlocked,
+        ...(door ? { subscriptions: door.summary() } : {}),
         docs: "https://paydlux.com/check/",
       });
       return;
@@ -188,7 +193,21 @@ export function startCheck(cfg: CheckConfig) {
       });
       return;
     }
-    if (p !== "/check") { send(404, { error: "not_found", hint: "POST /check {url, vault?}; then GET /check?order=ID&tx=HASH" }); return; }
+    if (p !== "/check") {
+      // Door subscriptions ride this server: same TLS, same vault, same
+      // primitives — one more product without a second service to babysit.
+      if (door && (p === "/door" || p === "/door/status")) {
+        let dbody: any = null;
+        if (req.method === "POST") {
+          let raw = "";
+          for await (const c of req) { raw += c; if (raw.length > 16_000) break; }
+          try { dbody = raw ? JSON.parse(raw) : null; } catch { dbody = null; }
+        }
+        await door(req, res, url, send, dbody);
+        return;
+      }
+      send(404, { error: "not_found", hint: "POST /check {url, vault?}; then GET /check?order=ID&tx=HASH" }); return;
+    }
 
     sweepPending();
     let body: any = null;

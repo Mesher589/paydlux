@@ -35,11 +35,12 @@ const PAYJSON = JSON.stringify({ scheme: "x402-stellar", network: "stellar:testn
 // ledger stub builder. The stub tx memo must match the CURRENT order's memo
 // (verify compares want.memo), except in the memo-forgery scenario.
 let currentMemo = "MATCH";
+let currentAmount = "0.1"; // door orders pay other amounts — stub must follow the order
 function ledgerStub(scenario: "ok" | "memo" | "under" | "fake-xlm" | "double" | "failed") {
   const calls: string[] = [];
   const tx: any = { successful: scenario !== "failed", memo_type: "text",
     memo: scenario === "memo" ? "ord_notthisone" : currentMemo, created_at: new Date().toISOString(), ledger: 123 };
-  const pay = (over: Partial<any> = {}) => ({ type: "payment", to: PAYEE, from: "GBUYER", amount: "0.1", asset_type: "native", ...over });
+  const pay = (over: Partial<any> = {}) => ({ type: "payment", to: PAYEE, from: "GBUYER", amount: currentAmount, asset_type: "native", ...over });
   const ops = scenario === "double" ? [pay(), pay()]
     : scenario === "under" ? [pay({ amount: "0.01" })]
     : scenario === "fake-xlm" ? [pay({ asset_type: "asset4", asset_code: "XLM", asset_issuer: "GFORGER" })]
@@ -73,10 +74,12 @@ const main = async () => {
   // free tier tuned small so the 429 gate is testable; the funnel file is a
   // scratch path — the suite must prove persistence survives a restart.
   const FUNNEL_FILE = process.env.TMPDIR ? process.env.TMPDIR + "paydlux-funnel-test.json" : "/tmp/paydlux-funnel-test.json";
-  try { fs.rmSync(FUNNEL_FILE, { force: true }); } catch {}
+  const DOOR_FILE = FUNNEL_FILE.replace("funnel", "door-subs");
+  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); } catch {}
   const srv = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE, fetchJson: dyn,
     probeResolve: async () => ["93.184.216.34"], // example.com's old public IP — keeps happy path off real DNS
-    probeTransport: (o) => probe402(o), funnelFile: FUNNEL_FILE, freePerIpPerDay: 3, freeGlobalPerDay: 100 });
+    probeTransport: (o) => probe402(o), funnelFile: FUNNEL_FILE, freePerIpPerDay: 3, freeGlobalPerDay: 100,
+    door: { payee: PAYEE, network: "testnet", launchPrice: "25", listPrice: "80", launchSlots: 2, subsFile: DOOR_FILE, fetchJson: dyn } });
   await srv.listen(PORT);
 
   console.log("http surface:");
@@ -201,6 +204,43 @@ const main = async () => {
       "funnel file on disk matches live counters (survives restart)");
     const r = await api("/");
     ok(String(r.json?.free).includes("/free"), "GET / 402 advertises the free path");
+  }
+
+  console.log("door subscriptions (launch slots enforced by the order, not the page):");
+  {
+    const DOOR = (email: string, txq = "") => api(`/door${txq}`, txq ? undefined : { method: "POST", body: JSON.stringify({ url: "https://customer.example/api", email }) });
+    const badReq = await api("/door", { method: "POST", body: "{}" });
+    ok(badReq.status === 400, "POST /door without url/email → 400");
+    const noMail = await api("/door", { method: "POST", body: JSON.stringify({ url: "https://x.example", email: "nope" }) });
+    ok(noMail.status === 400, "invalid email → 400");
+    const s0 = await api("/door/status?email=nobody@example.com");
+    ok(s0.status === 404 && s0.json?.error === "no_subscription", "status for unknown email → 404 no_subscription");
+
+    const payDoor = async (email: string, txHash: string) => {
+      const r = await DOOR(email);
+      const j: any = r.json;
+      currentMemo = j.memo; currentAmount = j.maxAmountRequired;
+      const g = await api(`/door?order=${j.order}&tx=${txHash}&claim=${j.claim}`);
+      return { order: j, price: j.maxAmountRequired, got: g, body: g.json };
+    };
+    const d1 = await payDoor("a@customer.example", "a1".repeat(32));
+    ok(d1.price === "25" && d1.body?.data?.subscription?.active === true && d1.body?.proof?.tx, "paid door order → active subscription at launch price 25 + proof");
+    const st = await api("/door/status?email=a@customer.example");
+    ok(st.json?.active === true && st.json?.days_left >= 29, "status: paid up ~30 days ahead");
+    const race = await api(`/door?order=${d1.order.order}&tx=${"a1".repeat(32)}`);
+    ok(race.status === 403, "door delivery without the claim secret → 403 (ledger-race defence shared with /check)");
+    const d2 = await payDoor("b@customer.example", "b2".repeat(32));
+    ok(d2.price === "25", "launch slot 2 still launch price");
+    const d3o = await DOOR("c@customer.example");
+    ok(d3o.status === 402 && d3o.json?.maxAmountRequired === "80", "slot 3: the ISSUED ORDER itself carries list price 80 — scarcity is in the terms, not a banner");
+    const renew = await payDoor("a@customer.example", "c3".repeat(32));
+    const st2 = await api("/door/status?email=a@customer.example");
+    ok(renew.body?.data?.subscription?.paid_through > st.json.paid_through && st2.json?.days_left >= 59,
+      "renewal extends the SAME subscription from paid_through, not from today");
+    ok(fs.existsSync(DOOR_FILE) && JSON.parse(fs.readFileSync(DOOR_FILE, "utf8")).length === 2, "two subscriptions persisted to disk");
+    const statsDoor: any = (await api("/stats")).json;
+    ok(statsDoor?.subscriptions?.active_subscriptions === 2 && statsDoor.subscriptions.launch_slots === 2, "/stats now also shows the subscription line");
+    currentAmount = PRICE;
   }
 
   console.log("LIVE loop against the real testnet ledger:");
