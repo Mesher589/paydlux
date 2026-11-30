@@ -3,7 +3,7 @@
 // whole flow is testable without money — stellar/check-client-check.ts.
 export const CHECK_API = "https://check.paydlux.com";
 
-export type CheckTerms = { order: string; memo: string; maxAmountRequired: string; payTo: string; network: string; token: { code: string; issuer: string | null } };
+export type CheckTerms = { order: string; memo: string; claim?: string; maxAmountRequired: string; payTo: string; network: string; token: { code: string; issuer: string | null } };
 export type CheckOpts = { api?: string; fetchFn?: typeof fetch };
 
 type Ask = { ok: true; terms: CheckTerms } | { ok: false; error: string };
@@ -42,13 +42,13 @@ export async function checkBuy(url: string, pay: (t: CheckTerms) => Promise<stri
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, opts.pollMs ?? 4000));
     let j: any;
-    try { j = await (await f(`${opts.api ?? CHECK_API}/check?order=${t.order}&tx=${tx}`)).json(); }
+    try { j = await (await f(`${opts.api ?? CHECK_API}/check?order=${t.order}&tx=${tx}${t.claim ? "&claim=" + t.claim : ""}`)).json(); }
     catch { continue; }
     if (j?.data) return { ok: true, report: j.data, receipt: j.receipt, proof: j.proof, tx };
     if (j?.error && j.error !== "not_paid_yet") return { ok: false, reason: j.error + (j.tx ? " (tx " + j.tx + ")" : ""), tx };
   }
   return { ok: false, reason: "payment sent but no report within the timeout — poll later: " +
-    `${opts.api ?? CHECK_API}/check?order=${t.order}&tx=${tx}`, tx };
+    `${opts.api ?? CHECK_API}/check?order=${t.order}&tx=${tx}${t.claim ? "&claim=" + t.claim : ""}`, tx };
 }
 
 /** One honest line a human or an agent can act on. */

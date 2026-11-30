@@ -5,7 +5,7 @@ import { checkAsk, checkBuy, verdictLine } from "./check-client.js";
 let pass = 0, fail = 0;
 const ok = (c: boolean, name: string, d = "") => { if (c) { pass++; console.log("  ok  " + name); } else { fail++; console.log("  FAIL " + name + (d ? " — " + d : "")); } };
 
-const TERMS = { order: "ord_aaa", memo: "ord_aaa", maxAmountRequired: "0.08", payTo: "GV", network: "stellar:public", token: { code: "XLM", issuer: null } };
+const TERMS = { order: "ord_aaa", memo: "ord_aaa", claim: "cafe0000cafe0000cafe0000", maxAmountRequired: "0.08", payTo: "GV", network: "stellar:public", token: { code: "XLM", issuer: null } };
 
 function stubScript(script: Array<(req: { url: string; init?: any }) => any>) {
   const seen: string[] = [];
@@ -46,7 +46,7 @@ const main = async () => {
       { fetchFn: s.fn, pollMs: 10, timeoutMs: 5000 });
     ok(r.ok && paid === 1, "pay called exactly once", "paid=" + paid);
     ok(r.ok && r.receipt === "chk_1" && verdictLine(r).startsWith("PAYABLE"), "report + receipt + verdict line");
-    ok(s.seen.filter((x) => x.startsWith("GET")).every((x) => x.includes("order=ord_aaa&tx=") ), "poll always names OUR order and tx");
+    ok(s.seen.filter((x) => x.startsWith("GET")).every((x) => x.includes("order=ord_aaa&tx=") && x.includes("claim=cafe0000cafe0000cafe0000")), "poll always names OUR order, tx, and claim secret");
   }
   { // 409 (double-spend of our own tx) surfaces, does not loop
     const s = stubScript([() => ({ status: 402, ...TERMS }), () => ({ error: "payment_already_used" })]);

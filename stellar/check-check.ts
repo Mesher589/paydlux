@@ -57,11 +57,11 @@ const stubProbe = (status: number, headers: Record<string, string> = {}, text = 
   return t;
 };
 
-async function order(srv: any, url = "https://probe-target.example/api"): Promise<{ order: string; memo: string; hdr: string }> {
+async function order(srv: any, url = "https://probe-target.example/api"): Promise<{ order: string; memo: string; claim: string; hdr: string }> {
   const r = await api("/check", { method: "POST", body: JSON.stringify({ url }) });
   const j: any = r.json;
   currentMemo = j.memo;
-  return { order: j.order, memo: j.memo, hdr: String(r.headers["x-payment"] ?? "") };
+  return { order: j.order, memo: j.memo, claim: String(j.claim ?? ""), hdr: String(r.headers["x-payment"] ?? "") };
 }
 
 const main = async () => {
@@ -94,13 +94,22 @@ const main = async () => {
   {
     const o1 = await order(srv);
     const sizeBefore = srv.book.size;
-    const poll: any = (await api(`/check?order=${o1.order}`)).json;
+    const poll: any = (await api(`/check?order=${o1.order}&claim=${o1.claim}`)).json;
     ok((poll as any).paid === false && (poll as any).order === o1.order && srv.book.size === sizeBefore, "poll reuses order, mints nothing");
     ok(o1.hdr.includes("maxAmountRequired") && o1.memo.startsWith("ord_"), "402 carries x-payment header + unguessable memo");
-    const bad: any = (await api(`/check?order=${o1.order}&tx=notreal`)).json;
+    ok(/^[0-9a-f]{24}$/.test(o1.claim) && o1.hdr.includes(o1.claim), "402 issues a 128-bit claim secret (in body + x-payment)");
+    const bad: any = (await api(`/check?order=${o1.order}&tx=notreal&claim=${o1.claim}`)).json;
     ok((bad as any).error === "not_paid_yet" && (bad as any).reason.includes("not a transaction hash"), "junk tx → 202 not_paid_yet");
     const unk = await api(`/check?order=ord_nope&tx=${"ab".repeat(32)}`);
     ok(unk.status === 400, "unknown order + tx → 400");
+    // The on-chain race: a watcher who read memo=ord_… off a stranger's
+    // payment knows order+tx but NOT the claim — every door must answer 403.
+    const race = await api(`/check?order=${o1.order}&tx=${"ab".repeat(32)}`);
+    ok(race.status === 403 && race.json?.error === "claim_required", "order+tx without claim (the on-chain race) → 403, no status leak");
+    const race2 = await api(`/check?order=${o1.order}&tx=${"ab".repeat(32)}&claim=deadbeefdeadbeefdeadbeef`);
+    ok(race2.status === 403, "wrong claim → same 403, indistinguishable");
+    const race3 = await api(`/check?order=${o1.order}`);
+    ok(race3.status === 403, "status poll without claim → 403");
   }
 
   console.log("ledger verification (stub must be consulted):");
@@ -114,7 +123,7 @@ const main = async () => {
   for (const [sc, name, frag] of forgeries) {
     scenario = sc;
     const o = await order(srv);
-    const v: any = (await api(`/check?order=${o.order}&tx=${"ab".repeat(32)}`, undefined)).json;
+    const v: any = (await api(`/check?order=${o.order}&tx=${"ab".repeat(32)}&claim=${o.claim}`, undefined)).json;
     ok((v as any).error === "not_paid_yet" && String((v as any).reason).includes(frag), name, JSON.stringify(v).slice(0, 120));
   }
   scenario = "ok";
@@ -124,25 +133,25 @@ const main = async () => {
   {
     probe402 = stubProbe(402, { "x-payment": PAYJSON });
     const o = await order(srv);
-    const r = await api(`/check?order=${o.order}&tx=${"ab".repeat(32)}`);
+    const r = await api(`/check?order=${o.order}&tx=${"ab".repeat(32)}&claim=${o.claim}`);
     const j: any = r.json;
     paidOnce = "ab".repeat(32);
     ok(r.status === 200 && j.data?.report?.verdict === "PAYABLE" && probe402.calls === 1, "verified payment → 200 PAYABLE report, probe ran exactly once");
     ok(String(j.receipt).startsWith("chk_") && j.proof?.tx === paidOnce, "receipt + proof attached");
     ok(String(r.headers["x-payment-response"]).includes("ledger"), "x-payment-response header set");
-    const again = await api(`/check?order=${o.order}&tx=${paidOnce}`);
+    const again = await api(`/check?order=${o.order}&tx=${paidOnce}&claim=${o.claim}`);
     ok(again.status === 409, "same order + same tx again → 409 order_already_paid");
     const o2 = await order(srv);
-    const reuse = await api(`/check?order=${o2.order}&tx=${paidOnce}`);
+    const reuse = await api(`/check?order=${o2.order}&tx=${paidOnce}&claim=${o2.claim}`);
     ok(reuse.status === 409, "same tx on a different order → 409 payment_already_used");
-    const poll2: any = (await api(`/check?order=${o.order}`)).json;
+    const poll2: any = (await api(`/check?order=${o.order}&claim=${o.claim}`)).json;
     ok((poll2 as any).paid === true, "poll after payment reports paid:true");
   }
 
   console.log("paid probe honesty:");
   {
     const o = await order(srv, "http://127.0.0.1:9999/internal");
-    const r = await api(`/check?order=${o.order}&tx=${"cd".repeat(32)}`); // fresh tx — the happy-path hash is spent
+    const r = await api(`/check?order=${o.order}&tx=${"cd".repeat(32)}&claim=${o.claim}`); // fresh tx — the happy-path hash is spent
     const j: any = r.json;
     ok(r.status === 200 && j.data.report.verdict === "REFUSED" && j.data.report.security.privateTargetRefused === true,
       "private target → report says REFUSED, never probed");
@@ -174,11 +183,13 @@ const main = async () => {
     let j: any = null;
     for (let i = 0; i < 12 && !j?.data; i++) {
       await new Promise((r) => setTimeout(r, 2500));
-      j = (await api(`/check?order=${o.order}&tx=${sub.hash}`)).json;
+      j = (await api(`/check?order=${o.order}&tx=${sub.hash}&claim=${o.claim}`)).json;
     }
     ok(j?.data?.report?.verdict === "PAYABLE" && j?.proof?.tx === sub.hash, "real XLM with the right memo → 200 PAYABLE report", JSON.stringify(j).slice(0, 160));
     const o3 = await order(srv2);
-    const reuse2: any = (await api(`/check?order=${o3.order}&tx=${sub.hash}`)).json;
+    const raceLive: any = (await api(`/check?order=${o3.order}&tx=${sub.hash}`)).json;
+    ok((raceLive as any).error === "claim_required" || (raceLive as any).error === "unknown_order", "live: spent-tx race on another order leaks nothing");
+    const reuse2: any = (await api(`/check?order=${o3.order}&tx=${sub.hash}&claim=${o3.claim}`)).json;
     ok((reuse2 as any).error === "payment_already_used", "live: that real payment can never buy a second report");
     srv2res.server.close();
   }

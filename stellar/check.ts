@@ -8,7 +8,7 @@
 //
 // The probe runs AFTER payment is verified — a free probe would turn this
 // service into a free scanner, which is exactly the abuse the probe prevents.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { OrderBook, verifyIncomingPayment, type Network } from "./receive.js";
 import { probeEndpoint, type Resolver, type Transport } from "./endpoint-probe.js";
@@ -26,7 +26,7 @@ export type CheckConfig = {
   probeTransport?: Transport;           // probe network seam
 };
 
-type Pending = { url: string; createdAt: number };
+type Pending = { url: string; claim: string; createdAt: number };
 
 export function startCheck(cfg: CheckConfig) {
   const book = new OrderBook(3600);
@@ -36,14 +36,19 @@ export function startCheck(cfg: CheckConfig) {
     for (const [id, p] of pending) if (p.createdAt < cut) pending.delete(id);
   };
 
-  const terms = (order?: { id: string; memo: string }) => ({
+  // Delivery of a paid report is bound to a claim secret that ONLY appears
+  // in the TLS 402 response — never on-chain. The memo is public ledger text:
+  // anyone watching the vault's ops could read "memo=ord_…" off a stranger's
+  // payment and race them to GET /check?order=…&tx=… to steal the report they
+  // just paid for. A claim the ledger never saw makes that race unwinnable.
+  const terms = (order?: { id: string; memo: string }, claim?: string) => ({
     scheme: "stellar-exact",
     network: `stellar:${cfg.network}`,
     maxAmountRequired: cfg.price,
     payTo: cfg.payee,
     token: { code: "XLM", issuer: null },
     mode: "metered-check",
-    memo: order?.memo, order: order?.id,
+    memo: order?.memo, order: order?.id, claim,
     maxTimeoutSeconds: 3600, version: "1",
     note: "is endpoint safe before your agent pays it; verified on the ledger",
   });
@@ -75,7 +80,7 @@ export function startCheck(cfg: CheckConfig) {
       send(402, {
         error: "payment_required",
         service: "paydlux check — read a 402 endpoint's terms before your agent pays it",
-        how: 'POST /check {"url":"https://target"} to open an order, pay the terms it returns, then GET /check?order=ID&tx=HASH',
+        how: 'POST /check {"url":"https://target"} to open an order, pay the terms it returns, then GET /check?order=ID&tx=HASH&claim=CLAIM (claim came from the 402 response)',
         price: cfg.price + " XLM (native) on stellar:public",
         docs: "https://paydlux.com/check/",
         terms: "https://check.paydlux.com/terms",
@@ -94,11 +99,21 @@ export function startCheck(cfg: CheckConfig) {
 
     const tx = url.searchParams.get("tx");
     const asked = url.searchParams.get("order") ?? body?.order;
+    const claim = url.searchParams.get("claim");
+    const sameClaim = (a: string) => {
+      const x = Buffer.from(a), y = Buffer.from(claim ?? "");
+      return x.length === y.length && timingSafeEqual(x, y);
+    };
 
     // paid delivery
     if (tx) {
       const order = asked ? book.get(asked) : undefined;
       if (!order) { send(400, { error: "unknown_order", hint: "POST /check {url} first, then pay, then retry with ?tx=" }); return; }
+      const pend = pending.get(order.id);
+      // Claim gate FIRST, before any status the ledger already knows: a bare
+      // ?order&tx GET must not even answer 409, because 409 confirms which
+      // on-chain payment belongs to which order.
+      if (!pend || !sameClaim(pend.claim)) { send(403, { error: "claim_required", hint: "GET /check?order=..&tx=..&claim=.. — the claim came back in the POST /check 402 response and is not on the ledger" }); return; }
       if (order.redeemedTx) { send(409, { error: "order_already_paid", tx: order.redeemedTx }); return; }
       if (book.isSpent(tx)) { send(409, { error: "payment_already_used" }); return; }
       const v = await verifyIncomingPayment(tx, {
@@ -108,8 +123,10 @@ export function startCheck(cfg: CheckConfig) {
       if (!v.ok) { send(202, { error: "not_paid_yet", reason: v.reason, order: order.id, memo: order.memo }); return; }
 
       book.markSpent(tx, order.id);
-      const target = pending.get(order.id)?.url ?? "";
-      pending.delete(order.id);
+      // The pending entry (and its claim) deliberately survives delivery so a
+      // retry with the same claim gets a clean 409, not a confusing 403; the
+      // hourly sweep removes it.
+      const target = pend.url;
       const report = await probeEndpoint(target, { resolve: cfg.probeResolve, transport: cfg.probeTransport });
       const receipt = "chk_" + createHash("sha256").update(order.id + "|" + tx).digest("hex").slice(0, 12);
       send(200, {
@@ -121,10 +138,12 @@ export function startCheck(cfg: CheckConfig) {
       return;
     }
 
-    // status poll — must not mint
+    // status poll — must not mint, and must not leak the payment link
     if (asked) {
       const order = book.get(asked);
       if (!order) { send(404, { error: "unknown_order", hint: "the order expired; ask for a new one" }); return; }
+      const pend = pending.get(order.id);
+      if (!pend || !sameClaim(pend.claim)) { send(403, { error: "claim_required" }); return; }
       if (order.redeemedTx) { send(200, { paid: true, tx: order.redeemedTx, order: order.id }); return; }
       send(202, { paid: false, order: order.id, memo: order.memo, reason: "no payment seen for this order yet" });
       return;
@@ -136,8 +155,10 @@ export function startCheck(cfg: CheckConfig) {
       return;
     }
     const order = book.issue(cfg.price, { code: "XLM" }, body.vault ? String(body.vault) : undefined);
-    pending.set(order.id, { url: body.url, createdAt: Date.now() });
-    send(402, { error: "payment_required", ...terms(order) }, { "x-payment": JSON.stringify(terms(order)) });
+    const claimSecret = randomBytes(12).toString("hex");
+    pending.set(order.id, { url: body.url, claim: claimSecret, createdAt: Date.now() });
+    const t = terms(order, claimSecret);
+    send(402, { error: "payment_required", ...t }, { "x-payment": JSON.stringify(t) });
   });
 
   return {

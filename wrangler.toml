@@ -6,13 +6,23 @@
 # that encodes a live money address), and the deploy is this file plus
 # `npm run site:deploy`.
 #
-# There is no worker script here on purpose — the whole site is static files.
+# There is one script (src/site-worker.mjs) and it does exactly one thing:
+# /api/check* proxies the real metered checker on check.paydlux.com. Every
+# other path is a static asset and never runs script code.
+#
 # The custom domains are declared so a deploy cannot silently drop them; they
 # were originally created in the dashboard, and a config that omits routes
 # leaves them alone, but a config that states them is safer than one that
 # relies on that.
 name = "paydlux"
-compatibility_date = "2026-10-30"
+# NOTE: 2026-10-30 shipped a version where the implicit ASSETS binding came
+# back undefined at runtime (asset-miss 500s; found live 2026-11-29). Pinned a
+# year back until that compat date is re-verified against Workers-with-assets.
+compatibility_date = "2025-10-30"
+
+# One small script for the single dynamic route (/api/check* -> the checker).
+# Asset matches still bypass the worker entirely; the static site is unchanged.
+main = "src/site-worker.mjs"
 
 assets = { directory = "site" }
 
