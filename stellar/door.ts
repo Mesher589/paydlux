@@ -24,12 +24,26 @@ export const SUB_DAYS = 30;
 export type DoorConfig = {
   payee: string;
   network: Network;
-  launchPrice: string;   // decimal XLM while launch slots remain
-  listPrice: string;     // decimal XLM once they don't
+  launchPrice?: string;  // fixed decimal XLM while launch slots remain (legacy/tests)
+  listPrice?: string;    // fixed decimal XLM once they don't
+  launchUsd?: number;    // USD-pegged: the order carries $launchUsd worth of XLM,
+  listUsd?: number;      // computed at the live rate the moment the order opens.
   launchSlots: number;
   subsFile?: string;     // persistence; default: memory only (tests)
   fetchJson?: (url: string) => Promise<{ status: number; body: any } | null>;
+  fetchUsdRate?: () => Promise<number | null>;  // XLM/USD; default CoinGecko
 };
+
+async function coinGeckoUsdPerXlm(): Promise<number | null> {
+  try {
+    const r = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=stellar&vs_currencies=usd",
+      { headers: { accept: "application/json" } });
+    if (!r.ok) return null;
+    const j: any = await r.json();
+    const n = Number(j?.stellar?.usd);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch { return null; }
+}
 
 export type Sub = { id: string; email: string; url: string; paidThrough: number; lastTx: string; createdAt: number };
 type DoorOrder = { id: string; memo: string; claim: string; email: string; url: string; price: string; createdAt: number };
@@ -61,11 +75,26 @@ export function createDoorHandler(cfg: DoorConfig) {
     for (const [id, o] of orders) if (o.createdAt < cut) orders.delete(id);
   };
   const activeSubs = () => subs.filter((s) => s.paidThrough > Date.now());
-  const priceNow = () => (activeSubs().length < cfg.launchSlots ? cfg.launchPrice : cfg.listPrice);
+  // USD-pegged pricing: the ledger amount is computed at order-open time from
+  // the live XLM/USD rate, rounded UP so we never earn less than the sticker.
+  // If the rate feed is down we refuse to open an order rather than price blind.
+  let rateCache: { usd: number; at: number } | null = null;
+  const pegged = cfg.launchUsd != null && cfg.listUsd != null;
+  const priceNow = async (): Promise<{ xlm: string; usd?: number; rate?: number } | null> => {
+    if (!pegged) return { xlm: activeSubs().length < cfg.launchSlots ? String(cfg.launchPrice) : String(cfg.listPrice) };
+    const usd = activeSubs().length < cfg.launchSlots ? cfg.launchUsd! : cfg.listUsd!;
+    if (!rateCache || Date.now() - rateCache.at > 600_000) {
+      const n = await (cfg.fetchUsdRate ?? coinGeckoUsdPerXlm)().catch(() => null);
+      if (n) rateCache = { usd: n, at: Date.now() };
+    }
+    if (!rateCache) return null;
+    const xlm = Math.ceil(usd / rateCache.usd * 10000) / 10000;
+    return { xlm: xlm.toFixed(4), usd, rate: rateCache.usd };
+  };
   const findSub = (email: string) => subs.find((s) => s.email === email);
-  const terms = (o?: DoorOrder) => ({
+  const terms = (priceXlm: string, o?: DoorOrder) => ({
     scheme: "stellar-exact", network: `stellar:${cfg.network}`,
-    maxAmountRequired: o?.price ?? priceNow(), payTo: cfg.payee,
+    maxAmountRequired: o?.price ?? priceXlm, payTo: cfg.payee,
     token: { code: "XLM", issuer: null }, mode: "door-subscription",
     memo: o?.memo, order: o?.id, claim: o?.claim,
     maxTimeoutSeconds: 3600, version: "1",
@@ -89,7 +118,10 @@ export function createDoorHandler(cfg: DoorConfig) {
       send(200, {
         id: s.id, url: s.url, active, paid_through: iso(s.paidThrough),
         days_left: Math.max(0, Math.ceil((s.paidThrough - Date.now()) / DAY)),
-        renew: { how: "POST /door {\"url\":…, \"email\":…} again — payment extends 30 days from paid_through", price: priceNow() + " XLM" },
+        renew: pegged
+          ? { how: "POST /door {\"url\":…, \"email\":…} again — payment extends 30 days from paid_through",
+              price: `US$${activeSubs().length < cfg.launchSlots ? cfg.launchUsd : cfg.listUsd} in XLM, computed at the live rate when the order opens` }
+          : { how: "POST /door {\"url\":…, \"email\":…} again — payment extends 30 days from paid_through", price: (activeSubs().length < cfg.launchSlots ? cfg.launchPrice : cfg.listPrice) + " XLM" },
         proof: { last_tx: s.lastTx, verify: `https://horizon${cfg.network === "public" ? "" : "-testnet"}.stellar.org/transactions/${s.lastTx}` },
       });
       return true;
@@ -153,16 +185,20 @@ export function createDoorHandler(cfg: DoorConfig) {
     const target = body.url.trim();
     const renewal = findSub(email);
     if (!renewal && activeSubs().length >= cfg.launchSlots + 1000) { send(503, { error: "waitlist_only" }); return true; }
-    const order = book.issue(priceNow(), { code: "XLM" });
+    const pr = await priceNow();
+    if (!pr) { send(503, { error: "price_feed_unavailable", hint: "the XLM/USD rate feed is unreachable — we refuse to price an order blind, try again shortly" }); return true; }
+    const order = book.issue(pr.xlm, { code: "XLM" });
     const claimSecret = randomBytes(12).toString("hex");
     orders.set(order.id, { id: order.id, memo: order.memo, claim: claimSecret, email, url: target, price: order.amount, createdAt: Date.now() });
-    const t = terms(orders.get(order.id));
+    const t = terms(pr.xlm, orders.get(order.id));
     send(402, {
       error: "payment_required",
       service: "paydlux door — a 402 payment door in front of your API, set up and operated for you",
       subscription: renewal ? `renewing ${renewal.id} (+30 days)` : "new subscription — a human sets your door up within one business day",
-      price_now: priceNow() + " XLM per 30 days",
-      launch: { price: cfg.launchPrice, list: cfg.listPrice, slots: cfg.launchSlots, active: activeSubs().length, note: "while active subs < slots, the order carries the launch price" },
+      price_now: order.amount + " XLM per 30 days" + (pr.usd ? ` = US$${pr.usd} at ${pr.rate} USD/XLM, priced the moment this order opened` : ""),
+      launch: { slots: cfg.launchSlots, active: activeSubs().length,
+        ...(pegged ? { launch_usd: cfg.launchUsd, list_usd: cfg.listUsd, usd_per_xlm: pr.rate } : { price: cfg.launchPrice, list: cfg.listPrice }),
+        note: "while active subs < slots, the order carries the launch price" },
       how: `pay the terms below with this order's memo, then GET /door?order=${order.id}&tx=<hash>&claim=${claimSecret}`,
       ...t,
     }, { "x-payment": JSON.stringify(t) });
@@ -170,8 +206,10 @@ export function createDoorHandler(cfg: DoorConfig) {
   };
   return Object.assign(handle, {
     summary: () => ({
-      active_subscriptions: activeSubs().length, launch_slots: cfg.launchSlots,
-      launch_price: cfg.launchPrice, list_price: cfg.listPrice, subscription_days: SUB_DAYS,
+      active_subscriptions: activeSubs().length, launch_slots: cfg.launchSlots, subscription_days: SUB_DAYS,
+      ...(pegged
+        ? { launch_usd: cfg.launchUsd, list_usd: cfg.listUsd, usd_per_xlm: rateCache?.usd ?? null }
+        : { launch_price: cfg.launchPrice, list_price: cfg.listPrice }),
     }),
   });
 }

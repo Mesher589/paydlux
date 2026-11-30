@@ -253,6 +253,38 @@ const main = async () => {
     ok(statsWl?.waitlist_signups === 1, "/stats shows the waitlist count");
     const wlRaw = await api("/waitlist", { method: "POST", body: "{}", headers: { origin: "https://paydlux.com" } });
     ok(wlRaw.headers["access-control-allow-origin"] === "https://paydlux.com", "waitlist responses carry the page-origin CORS header");
+
+    // ---- USD-pegged door: the order carries $5 worth of XLM at the rate we saw ----
+    const apiPeg = (port: number, init: { path: string; method?: string; body?: string }) => new Promise<any>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path: init.path, method: init.method ?? "GET",
+        headers: { host: HOST, "content-type": "application/json", ...(init.body ? { "content-length": Buffer.byteLength(init.body) } : {}) } }, (res) => {
+        let raw = ""; res.on("data", (c) => (raw += c));
+        res.on("end", () => { let j: any = null; try { j = JSON.parse(raw); } catch {} resolve({ status: res.statusCode ?? 0, json: j }); });
+      });
+      req.on("error", reject); if (init.body) req.write(init.body); req.end();
+    });
+    let rateCalls = 0;
+    const DOOR_PEG = FUNNEL_FILE.replace(/[^/]+$/, "door-peg.json");
+    try { fs.rmSync(DOOR_PEG, { force: true }); } catch {}
+    const srvPeg: any = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE, fetchJson: dyn,
+      door: { payee: PAYEE, network: "testnet", launchUsd: 5, listUsd: 10, launchSlots: 2, subsFile: DOOR_PEG,
+              fetchJson: dyn, fetchUsdRate: async () => { rateCalls++; return 0.5; } } });
+    await srvPeg.listen(PORT + 1);
+    const peg1 = await apiPeg(PORT + 1, { path: "/door", method: "POST", body: JSON.stringify({ url: "https://api.test/x", email: "peg@paydlux.com" }) });
+    ok(peg1.status === 402 && Number(peg1.json.maxAmountRequired) === 10, "pegged door: $5 launch at 0.5 USD/XLM prices the order at 10 XLM");
+    ok(String(peg1.json.price_now).includes("US$5 at 0.5"), "the 402 says which USD target and rate priced it");
+    ok(peg1.json.launch.launch_usd === 5 && peg1.json.launch.list_usd === 10 && peg1.json.launch.usd_per_xlm === 0.5, "launch block speaks USD now");
+    const peg2 = await apiPeg(PORT + 1, { path: "/door", method: "POST", body: JSON.stringify({ url: "https://api.test/y", email: "peg2@paydlux.com" }) });
+    ok(rateCalls === 1, "rate feed cached across orders (one fetch for two orders)");
+    const pegStats = await apiPeg(PORT + 1, { path: "/stats" });
+    ok(pegStats.json?.subscriptions?.launch_usd === 5 && pegStats.json.subscriptions.usd_per_xlm === 0.5, "/stats peg line: sticker in USD + last rate");
+    srvPeg.server.close();
+    const srvDown: any = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE,
+      door: { payee: PAYEE, network: "testnet", launchUsd: 5, listUsd: 10, launchSlots: 2, fetchJson: dyn, fetchUsdRate: async () => null } });
+    await srvDown.listen(PORT + 2);
+    const pegDown = await apiPeg(PORT + 2, { path: "/door", method: "POST", body: JSON.stringify({ url: "https://api.test/x", email: "down@paydlux.com" }) });
+    ok(pegDown.status === 503 && pegDown.json?.error === "price_feed_unavailable", "no rate, no order: we never price blind");
+    srvDown.server.close();
   }
 
   console.log("LIVE loop against the real testnet ledger:");

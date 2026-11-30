@@ -1670,18 +1670,18 @@ async function check() {
 
   const freeLimit = Number(arg("free-limit") ?? 5);
   if (!Number.isInteger(freeLimit) || freeLimit < 0 || freeLimit > 1000) bad("--free-limit must be a whole number 0..1000");
-  const doorLaunch = arg("door-launch") ?? "25";
-  const doorList = arg("door-list") ?? "80";
+  const doorLaunchUsd = Number(arg("door-launch-usd") ?? 5);
+  const doorListUsd = Number(arg("door-list-usd") ?? 10);
   const doorSlots = Number(arg("door-slots") ?? 5);
-  if (!(Number(doorLaunch) > 0) || !(Number(doorList) >= Number(doorLaunch)) || !Number.isInteger(doorSlots) || doorSlots < 0)
-    bad("--door-launch/--door-list must be positive XLM amounts with list >= launch, --door-slots a whole number");
+  if (!(doorLaunchUsd > 0) || !(doorListUsd >= doorLaunchUsd) || !Number.isInteger(doorSlots) || doorSlots < 0)
+    bad("--door-launch-usd/--door-list-usd must be positive amounts with list >= launch, --door-slots a whole number");
   const svc = startCheck({
     hostname: CHECK_HOST, payee: vaultAddress, network, price,
     funnelFile: process.env.PAYDLUX_CHECK_FUNNEL ?? "logs/check-funnel.json",
     freePerIpPerDay: freeLimit,
     door: {
       payee: vaultAddress, network,
-      launchPrice: doorLaunch, listPrice: doorList, launchSlots: doorSlots,
+      launchUsd: doorLaunchUsd, listUsd: doorListUsd, launchSlots: doorSlots,
       subsFile: process.env.PAYDLUX_DOOR_SUBS ?? "logs/door-subs.json",
     },
   });
