@@ -161,13 +161,17 @@ export function startCheck(cfg: CheckConfig) {
     // The lead magnet: a quick verdict, free, rate-limited per IP. No claim,
     // no receipt, no ledger proof — that is what the paid path sells.
     if (p === "/free") {
-      if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /free with {"url": "https://…"}' }); return; }
+      // The web form on paydlux.com/check/ calls this directly, so the page
+      // origin must be allowed to read the verdict (simple-request pattern:
+      // the form sends text/plain to stay preflight-free).
+      const fcors = { "access-control-allow-origin": "https://paydlux.com" };
+      if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /free with {"url": "https://…"}' }, fcors); return; }
       let raw = "";
       for await (const c of req) { raw += c; if (raw.length > 16_000) break; }
       let body: any = null;
       try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
       if (typeof body?.url !== "string" || body.url.length > 2048) {
-        send(400, { error: "bad_request", hint: 'POST /free with {"url": "https://…"}' }); return;
+        send(400, { error: "bad_request", hint: 'POST /free with {"url": "https://…"}' }, fcors); return;
       }
       rollDay();
       if (freeIpCap > 0) {
@@ -177,7 +181,7 @@ export function startCheck(cfg: CheckConfig) {
           send(429, {
             error: "free_limit_exceeded", limit: `${freeIpCap} per IP per day`,
             buy: `POST /check {"url":"${body.url}"} pays ${cfg.price} XLM for a ledger-proven report`,
-          });
+          }, fcors);
           return;
         }
         const report = await probeEndpoint(body.url, { resolve: cfg.probeResolve, transport: cfg.probeTransport });
@@ -187,10 +191,10 @@ export function startCheck(cfg: CheckConfig) {
           data: { checked: body.url, report, tier: "free-quick" },
           note: "quick verdict — the paid check adds the ledger-verified receipt and an x402 payment response",
           buy: "POST /check {\"url\":…}",
-        });
+        }, fcors);
         return;
       }
-      send(429, { error: "free_tier_disabled", buy: "POST /check {\"url\":…}" });
+      send(429, { error: "free_tier_disabled", buy: "POST /check {\"url\":…}" }, fcors);
       return;
     }
     // A metered service whose front door answers 404 fails the one test the

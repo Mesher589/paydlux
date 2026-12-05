@@ -172,6 +172,7 @@ const main = async () => {
     ok(g.status === 400, "GET /free → 400 (POST only)");
     const bad = await api("/free", { method: "POST", body: "{}", headers: { "x-forwarded-for": "8.8.8.1" } });
     ok(bad.status === 400, "POST /free without url → 400");
+    ok(bad.headers["access-control-allow-origin"] === "https://paydlux.com", "/free answers are readable by the paydlux.com page (web form CORS)");
     const before = await api("/stats");
     ok(before.status === 200 && before.json?.paid?.orders_opened >= 1, "/stats answers aggregate counters");
 
