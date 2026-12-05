@@ -1684,6 +1684,11 @@ async function check() {
       launchUsd: doorLaunchUsd, listUsd: doorListUsd, launchSlots: doorSlots,
       subsFile: process.env.PAYDLUX_DOOR_SUBS ?? "logs/door-subs.json",
     },
+    launch: {
+      file: process.env.PAYDLUX_LAUNCH_FILE ?? "logs/launch-requests.json",
+      perIpPerDay: Number(arg("launch-per-ip") ?? 3),
+      globalPerDay: Number(arg("launch-per-day") ?? 50),
+    },
   });
   await svc.listen(cPort);
 

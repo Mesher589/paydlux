@@ -39,3 +39,5 @@ tmp/
 
 # runtime funnel counters + service logs — never public
 logs/
+# flagship intake form submissions — visitor emails, never commit
+logs/launch-requests.json

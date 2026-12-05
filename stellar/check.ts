@@ -49,6 +49,10 @@ export type CheckConfig = {
   freePerIpPerDay?: number;             // 0 disables the free tier entirely
   freeGlobalPerDay?: number;
   door?: DoorConfig;                    // when set, /door and /door/status answer on this server
+  // Self-serve intake for the agent-money flagship: a five-field form on
+  // paydlux.com/setup/ queues a provisioning request. No key material ever
+  // touches this box — it records intent; the founder provisions the vault.
+  launch?: { file: string; perIpPerDay?: number; globalPerDay?: number };
 };
 
 type Pending = { url: string; claim: string; createdAt: number; delivered?: boolean };
@@ -123,6 +127,11 @@ export function startCheck(cfg: CheckConfig) {
   });
 
   const door = cfg.door ? createDoorHandler({ ...cfg.door, network: cfg.network }) : null;
+  const launchCfg = cfg.launch ?? null;
+  const loadLaunch = (): any[] => {
+    if (!launchCfg) return [];
+    try { const j = JSON.parse(readFileSync(launchCfg.file, "utf8")); return Array.isArray(j) ? j : []; } catch { return []; }
+  };
 
   const server = createServer(async (req, res) => {
     // The tunnel forwards plain HTTP too. Order+memo over http are stealable
@@ -153,6 +162,8 @@ export function startCheck(cfg: CheckConfig) {
         paid: { orders_opened: funnel.issued, reports_delivered: funnel.delivered, expired_unpaid: funnel.expired },
         free_reports_delivered: funnel.free, free_refused_limit: funnel.freeBlocked,
         ...(door ? { subscriptions: door.summary() } : {}),
+        ...(launchCfg ? { launch: (() => { const t = new Date().toISOString().slice(0, 10); const l = loadLaunch();
+          return { today: l.filter((r: any) => String(r.at).slice(0, 10) === t).length, total: l.length }; })() } : {}),
         waitlist_signups: loadWaitlist(waitlistFile).length,
         docs: "https://paydlux.com/check/",
       });
@@ -232,6 +243,39 @@ export function startCheck(cfg: CheckConfig) {
           try { if (path.dirname(waitlistFile)) mkdirSync(path.dirname(waitlistFile), { recursive: true }); writeFileSync(waitlistFile, JSON.stringify(list)); } catch { /* best effort */ }
         }
         send(200, { ok: true, count: list.length, note: known ? "already on this list" : `you are #${list.length} for "${topic}"` }, cors);
+        return;
+      }
+      // Flagship intake: /setup/ posts here. Validated, rate-limited, persisted
+      // with the same primitives as the waitlist. Emails live on THIS disk only.
+      if (p === "/launch" && launchCfg) {
+        const cors = { "access-control-allow-origin": "https://paydlux.com" };
+        if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /launch {"email","buys","cap_usd","platform"}' }, cors); return; }
+        let raw = "";
+        for await (const c of req) { raw += c; if (raw.length > 4000) break; }
+        let body: any = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+        const email = String(body?.email ?? "").trim().toLowerCase();
+        const buys = String(body?.buys ?? "").slice(0, 400).trim();
+        const cap = Math.round(Number(body?.cap_usd ?? 0));
+        const platform = String(body?.platform ?? "").slice(0, 40) || "other";
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { send(400, { error: "bad_request", hint: "a valid email is required" }, cors); return; }
+        if (buys.length < 4) { send(400, { error: "bad_request", hint: "say in one line what the agent should buy" }, cors); return; }
+        if (!Number.isInteger(cap) || cap < 1 || cap > 5000) { send(400, { error: "bad_request", hint: "cap_usd: whole dollars per week, 1..5000" }, cors); return; }
+        const perIp = launchCfg.perIpPerDay ?? 3, globalCap = launchCfg.globalPerDay ?? 50;
+        const ip = clientIp(req);
+        const day = new Date().toISOString().slice(0, 10);
+        const list = loadLaunch();
+        if (list.filter((r: any) => String(r.at).slice(0, 10) === day).length >= globalCap
+          || list.filter((r: any) => r.ip === ip && String(r.at).slice(0, 10) === day).length >= perIp) {
+          send(429, { error: "launch_limit_exceeded", limit: `${perIp} per IP per day`, contact: "founder@paydlux.com" }, cors);
+          return;
+        }
+        list.push({ at: new Date().toISOString(), email, buys, cap_usd: cap, platform, ip });
+        try {
+          if (path.dirname(launchCfg.file)) mkdirSync(path.dirname(launchCfg.file), { recursive: true });
+          writeFileSync(launchCfg.file, JSON.stringify(list));
+        } catch { send(500, { error: "storage_failed" }, cors); return; }
+        send(200, { ok: true, position: list.length, next: "The founder emails your vault address and phone-app link within one business day." }, cors);
         return;
       }
       // Door subscriptions ride this server: same TLS, same vault, same

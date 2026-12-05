@@ -75,11 +75,13 @@ const main = async () => {
   // scratch path — the suite must prove persistence survives a restart.
   const FUNNEL_FILE = process.env.TMPDIR ? process.env.TMPDIR + "paydlux-funnel-test.json" : "/tmp/paydlux-funnel-test.json";
   const DOOR_FILE = FUNNEL_FILE.replace("funnel", "door-subs");
-  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "waitlist.json"), { force: true }); } catch {}
+  const LAUNCH_FILE = FUNNEL_FILE.replace(/[^/]+$/, "launch-test.json");
+  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "waitlist.json"), { force: true }); fs.rmSync(LAUNCH_FILE, { force: true }); } catch {}
   const srv = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE, fetchJson: dyn,
     probeResolve: async () => ["93.184.216.34"], // example.com's old public IP — keeps happy path off real DNS
     probeTransport: (o) => probe402(o), funnelFile: FUNNEL_FILE, freePerIpPerDay: 3, freeGlobalPerDay: 100,
-    door: { payee: PAYEE, network: "testnet", launchPrice: "25", listPrice: "80", launchSlots: 2, subsFile: DOOR_FILE, fetchJson: dyn } });
+    door: { payee: PAYEE, network: "testnet", launchPrice: "25", listPrice: "80", launchSlots: 2, subsFile: DOOR_FILE, fetchJson: dyn },
+    launch: { file: LAUNCH_FILE, perIpPerDay: 2, globalPerDay: 50 } });
   await srv.listen(PORT);
 
   console.log("http surface:");
@@ -254,6 +256,25 @@ const main = async () => {
     ok(statsWl?.waitlist_signups === 1, "/stats shows the waitlist count");
     const wlRaw = await api("/waitlist", { method: "POST", body: "{}", headers: { origin: "https://paydlux.com" } });
     ok(wlRaw.headers["access-control-allow-origin"] === "https://paydlux.com", "waitlist responses carry the page-origin CORS header");
+
+    // flagship intake (the /setup/ form queue): validated, capped, persisted
+    const la1 = await api("/launch", { method: "POST", body: JSON.stringify({ email: " Founder@Paydlux.com ", buys: " weather data from api.example.com ", cap_usd: 20, platform: "Claude" }) });
+    ok(la1.status === 200 && la1.json?.ok === true && la1.json.position === 1, "launch request accepted, queue position reported");
+    ok(la1.headers["access-control-allow-origin"] === "https://paydlux.com", "launch responses carry the page-origin CORS header");
+    const laFile1 = JSON.parse(fs.readFileSync(LAUNCH_FILE, "utf8"));
+    ok(laFile1[0]?.email === "founder@paydlux.com" && laFile1[0]?.buys === "weather data from api.example.com" && laFile1[0]?.cap_usd === 20, "launch record persisted with normalized fields");
+    const la2 = await api("/launch", { method: "POST", body: JSON.stringify({ email: "two@example.com", buys: "price feeds for market research", cap_usd: 5 }) });
+    ok(la2.status === 200 && la2.json?.position === 2, "second launch request increments the queue");
+    const laBad = await api("/launch", { method: "POST", body: JSON.stringify({ email: "nope", buys: "anything at all", cap_usd: 20 }) });
+    ok(laBad.status === 400, "launch refuses a malformed email");
+    const laCap = await api("/launch", { method: "POST", body: JSON.stringify({ email: "ok@example.com", buys: "weather data here", cap_usd: 99999 }) });
+    ok(laCap.status === 400 && /cap/.test(String(laCap.json?.hint)), "launch refuses an out-of-range weekly cap");
+    const laShort = await api("/launch", { method: "POST", body: JSON.stringify({ email: "ok@example.com", buys: "x", cap_usd: 10 }) });
+    ok(laShort.status === 400, "launch refuses an empty buys line");
+    const la429 = await api("/launch", { method: "POST", body: JSON.stringify({ email: "three@example.com", buys: "a valid request here", cap_usd: 9 }) });
+    ok(la429.status === 429 && la429.json?.error === "launch_limit_exceeded", "launch per-IP/day cap enforced");
+    const statsLa: any = (await api("/stats")).json;
+    ok(statsLa?.launch?.today === 2 && statsLa?.launch?.total === 2, "/stats shows the launch queue count");
 
     // ---- USD-pegged door: the order carries $5 worth of XLM at the rate we saw ----
     const apiPeg = (port: number, init: { path: string; method?: string; body?: string }) => new Promise<any>((resolve, reject) => {
