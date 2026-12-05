@@ -81,7 +81,29 @@ const main = async () => {
     const p = parsePayHeader(JSON.stringify({ payTo: "GX", scheme: "s" }));
     ok(p === null, "missing amount+asset → half-parsed counts as unparsed");
   }
+  {
+    const v2 = Buffer.from(JSON.stringify({
+      x402Version: 2, scheme: "exact", network: "base", error: "X-PAYMENT header is required",
+      accepts: [{ scheme: "exact", network: "base", maxAmountRequired: "0.001",
+        asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: "0xdead000000000000000000000000000000000001",
+        maxTimeoutSeconds: 60, extra: { name: "USDC", version: "2" } }],
+    })).toString("base64");
+    const p = parsePayHeader(v2);
+    ok(!!p && p.assetCode === "USDC" && p.maxAmountParts === "0.001" && p.payTo === "0xdead000000000000000000000000000000000001",
+      "x402 v2 base64 envelope parses; Base USDC contract prints as USDC");
+    const unk = Buffer.from(JSON.stringify({ accepts: [{ scheme: "exact", network: "base", maxAmountRequired: "1",
+      asset: "0x1111111111111111111111111111111111111111", payTo: "0x2222222222222222222222222222222222222222" }] })).toString("base64");
+    const pu = parsePayHeader(unk);
+    ok(!!pu && pu.assetCode === "0x1111…1111", "unknown token contract gets a shortened readable name, not raw 40-hex");
+  }
   ok(isPrivateIp("100.64.0.1") && isPrivateIp("172.16.0.1") && !isPrivateIp("172.32.0.1"), "CGNAT/172.16 boundaries");
+
+  console.log("LIVE: a stranger's x402 endpoint on the open internet parses too");
+  {
+    const r = await probeEndpoint("https://2s.io/api/weather/current");
+    ok(r.verdict === "PAYABLE" && (r as any).terms?.assetCode === "USDC",
+      "2s.io weather endpoint: PAYABLE, USDC — x402 v2 parsed over the real internet", JSON.stringify(r).slice(0, 160));
+  }
 
   console.log("LIVE: the first endpoint check.paydlux.com certifies is our own door");
   {

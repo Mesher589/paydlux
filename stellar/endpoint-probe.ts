@@ -47,21 +47,44 @@ export function isPrivateIp(ip: string): boolean {
 }
 
 const CAP = 1_048_576, TIMEOUT = 8_000;
-const PAY_HEADERS = ["x-payment", "x-payment-required", "x-payment-requirements", "x-payment-tokens", "payment"];
+const PAY_HEADERS = ["x-payment", "x-payment-required", "x-payment-requirements", "payment-required", "x-payment-tokens", "payment"];
+
+// x402 v2 sends the terms as base64(JSON), not raw JSON — decode-then-parse.
+// The offers live in accepts[]; we read the first (the one a client is told to pay).
+const KNOWN_ASSETS: Record<string, string> = {
+  // USDC across the chains x402 traffic actually lives on
+  "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "USDC", // Base
+  "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "USDC", // Ethereum
+  "0xaf88d065e77c8cc2239327c5edb3a432268e5831": "USDC", // Arbitrum
+  "0x2791bca1f2de4661ed88a30c99a7a9449aa84174": "USDC", // Polygon (bridged)
+  "0xc2132d05d31c914a87c6611c10748aeb04b58e8f": "USDC", // Polygon
+  "0x0b2c6862f47e5102061e4e567665488a6bbf3ea7": "USDC", // Avalanche Bridged
+  "epjfwdd5aufqssqem2qn1xzybapc8g4weggkzwytdt1v": "USDC", // Solana
+};
 
 export function parsePayHeader(raw: string): Omit<ProbeTerms, "headerName"> | null {
   let j: any;
-  try { j = JSON.parse(raw); } catch { return null; }
+  try { j = JSON.parse(raw); }
+  catch {
+    try { j = JSON.parse(Buffer.from(raw.trim(), "base64").toString("utf8")); } catch { return null; }
+  }
   if (!j || typeof j !== "object" || Array.isArray(j)) return null;
-  const acc = Array.isArray(j.accepted) && j.accepted.length ? j.accepted[0] : j;   // x402 batch or single
+  const acc = Array.isArray(j.accepts) && j.accepts.length ? j.accepts[0]
+    : Array.isArray(j.accepted) && j.accepted.length ? j.accepted[0] : j;   // x402 v2 / v1 batch or single
   const asset = acc.asset ?? acc.token ?? j.asset ?? j.token;
   const known = new Set(["scheme", "schemeId", "network", "maxAmountRequired", "max_amount", "minAmount",
-    "payTo", "pay_to", "asset", "token", "accepted", "resource", "mimeType", "maxTimeSeconds",
-    "maxTimeoutSeconds", "version", "x402Version", "extra", "memo", "order", "mode", "note"]);
-  const code = typeof asset === "object" && asset ? asset.code ?? null : typeof asset === "string" ? (asset.includes(":") ? asset.split(":")[0] : asset) : null;
+    "payTo", "pay_to", "asset", "token", "accepted", "accepts", "resource", "mimeType", "maxTimeSeconds",
+    "maxTimeoutSeconds", "version", "x402Version", "extra", "memo", "order", "mode", "note", "error", "amount"]);
+  let code = typeof asset === "object" && asset ? asset.code ?? null : typeof asset === "string" ? (asset.includes(":") ? asset.split(":")[0] : asset) : null;
   const issuer = typeof asset === "object" && asset ? asset.issuer ?? null : typeof asset === "string" && asset.includes(":") ? asset.split(":")[1] : null;
-  const amt = acc.maxAmountRequired ?? acc.max_amount ?? j.maxAmountRequired ?? j.minAmount;
-  if (code == null || amt == null || !(acc.payTo ?? acc.pay_to ?? j.payTo)) return null; // half-parsed → refuse to vouch
+  if (typeof code === "string" && /^0x[0-9a-fA-F]{40}$/.test(code))
+    code = KNOWN_ASSETS[code.toLowerCase()] ?? (code.slice(0, 6) + "…" + code.slice(-4)); // token contracts → a readable name
+  const amtE = acc.maxAmountRequired ?? acc.max_amount ?? j.maxAmountRequired ?? j.minAmount ?? acc.amount ?? j.amount;
+  // x402 v2 "amount" is atomic units (6 decimals for USDC); v1/maxAmountRequired is decimal.
+  const atomic = amtE != null && acc.maxAmountRequired == null && acc.max_amount == null && j.maxAmountRequired == null && j.minAmount == null;
+  if (amtE == null || code == null || !(acc.payTo ?? acc.pay_to ?? j.payTo)) return null; // half-parsed → refuse to vouch
+  let amt: string | number = amtE;
+  if (atomic && code === "USDC" && /^\d+$/.test(String(amtE))) amt = (Number(amtE) / 1e6).toString();
   return { payTo: String(acc.payTo ?? acc.pay_to ?? j.payTo),
     assetCode: String(code), assetIssuer: issuer == null ? null : String(issuer),
     maxAmountParts: String(amt), network: acc.network ? String(acc.network) : j.network ? String(j.network) : null,
@@ -121,10 +144,16 @@ export async function probeEndpoint(
   if (body.status !== 402)
     return { verdict: "NOT_PAYABLE", reason: `server answered ${body.status || "no response"}, not 402 Payment Required`, security: sec };
 
-  const hdr = PAY_HEADERS.find(h => body.headers[h] !== undefined);
-  if (!hdr)
+  const hdrs = PAY_HEADERS.filter(h => body.headers[h] !== undefined);
+  if (!hdrs.length)
     return { verdict: "NOT_PAYABLE", reason: "answered 402 but carries no payment-terms header we know", security: sec };
-  const terms = parsePayHeader(String(body.headers[hdr]));
+  // Some senders ship a version marker (x-payment-requirements: x402) next to
+  // the real envelope — try every candidate and take the first that parses.
+  let hdr = hdrs[0], terms: Omit<ProbeTerms, "headerName"> | null = null;
+  for (const h of hdrs) {
+    terms = parsePayHeader(String(body.headers[h]));
+    if (terms) { hdr = h; break; }
+  }
   if (!terms)
     // UNREADABLE is its own state, deliberately NOT NOT_PAYABLE: an
     // unparseable header is usually OUR parser gap on a legitimate endpoint
