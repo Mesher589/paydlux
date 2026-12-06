@@ -559,6 +559,11 @@ export function buildServer(cfg: Cfg): McpServer {
       // PDX-14: only this exact status URL, for this exact handle, is pollable.
       rememberStatus(res.handle, res.statusUrl);
       const needsApproval = !res.ok && (res.handle || res.statusUrl);
+      // 1.1 (round-5): a parked approval OUTLIVES the TTL — "the human has not
+      // answered in five minutes" is not a failure, and freeing the budget
+      // while the payment is still pending lets a second buy take the same
+      // room. It stays held until paydlux_payment_status reports a decision.
+      if (needsApproval && res.handle) book.park(held, res.handle);
       return text({
         ok: res.ok,
         status: res.status,
@@ -612,6 +617,11 @@ export function buildServer(cfg: Cfg): McpServer {
       const rec = wait_seconds ? await agent.waitForApproval({ statusUrl: status_url } as any, handle)
         : await f(status_url).then((r) => (r.ok ? r.json() : Promise.resolve(null))).catch(() => null);
       if (!rec) return text({ ok: true, status: "pending", handle, note: "no decision yet — check again in a few seconds" });
+      // A definitive record means a decision (approval or denial): the parked
+      // reservation gets a TTL from NOW (1.1) — the ledger takes over counting
+      // an approved payment within the grace window; a denial's budget returns
+      // shortly, never instantly, because settlement can trail the report.
+      if (handle) book.decide(handle);
       return text({ ok: true, decision: rec });
     });
   }

@@ -62,10 +62,28 @@ const defaultTransport: NonNullable<NetGuard["transport"]> = (o) => new Promise(
     }) as unknown as undefined,
     timeout: o.timeoutMs,
   }, (r) => {
-    let buf = "", over = false;
+    // 4.1 (round-5): bytes, not JavaScript string length — `buf += chunk`
+    // counted UTF-16 code units (a multibyte body fits MORE money than the
+    // cap claims) and decoded each chunk alone, corrupting characters that
+    // span chunk boundaries. Accumulate Buffers, count real bytes, decode once
+    // at the end, and REJECT explicitly when the cap breaks: a caller must
+    // never be handed a truncated body with a 200 and no explanation.
     const cap = o.maxBytes > 0 ? o.maxBytes : MAX_BYTES;
-    r.on("data", (c) => { buf += c; if (buf.length > cap) { over = true; r.destroy(); } });
-    r.on("end", () => res({ status: r.statusCode ?? 0, headers: r.headers, text: over ? "" : buf }));
+    const chunks: Buffer[] = [];
+    let bytes = 0, done = false;
+    r.on("data", (c: Buffer) => {
+      if (done) return;
+      bytes += c.length;
+      if (bytes > cap) {
+        done = true;
+        r.destroy();
+        rej(new Error(`response from ${hostHeader} exceeded the ${cap}-byte cap — refusing to hand over a truncated body`));
+        return;
+      }
+      chunks.push(c);
+    });
+    r.on("end", () => { if (!done) { done = true; res({ status: r.statusCode ?? 0, headers: r.headers, text: Buffer.concat(chunks).toString("utf8") }); } });
+    r.on("aborted", () => { if (!done) { done = true; rej(new Error("response aborted mid-stream")); } });
   });
   req.on("timeout", () => { req.destroy(); rej(new Error("request timed out")); });
   req.on("error", rej);

@@ -202,6 +202,51 @@ const main = async () => {
     ok("budget check uses the single snapshot", v.ok === true, JSON.stringify(v));
   }
 
+  console.log("\nround-5 roadmap items: parked lifecycle (1.1), boot validation (1.3)\n");
+
+  // (10) 1.1: a PARKED approval must survive every TTL until decided.
+  //     The scenario: 40 of 50 budget is parked for the human; the TTL clock
+  //     runs out; a second 20.0 buy must STILL be refused; only the human's
+  //     decision frees it (with grace, never instantly).
+  {
+    const book = new ReservationBook(1_000); // tiny TTL to emulate "minutes later"
+    const id = book.tryReserve(VAULT, 40, 50)!;
+    ok("big parked buy books first", id !== null);
+    book.park(id, "h-40");
+    ok("parked money survives well past the TTL", book.reserved(VAULT, Date.now() + 10 * 60_000) === 40,
+      `reserved=${book.reserved(VAULT, Date.now() + 10 * 60_000)}`);
+    ok("second buy refused while parked (40+20 > 50)", book.tryReserve(VAULT, 20, 50, Date.now() + 10 * 60_000) === null);
+    ok("decide() on an unknown handle books nothing", book.decide("no-such-handle") === false);
+    ok("decide() finds the parked reservation", book.decide("h-40") === true);
+    ok("after decision, room returns once grace passes",
+      book.reserved(VAULT, Date.now() + 10 * 60_000 + 2_000) === 0,
+      `reserved=${book.reserved(VAULT, Date.now() + 10 * 60_000 + 2_000)}`);
+  }
+
+  // (11) 1.3: a malformed policy must STOP THE BOOT, not become a looser one.
+  //     Constructor-level refusal — update() sanitizes a live rule-push; boot
+  //     has no reason to accept a limit it cannot verify.
+  {
+    const refuses = (name: string, p: any, frag: string) => {
+      let msg = "";
+      try { new PolicyEngine(p); } catch (e) { msg = (e as Error).message; }
+      ok(`boot refuses ${name}`, msg.includes(frag) && /refusing to start/.test(msg), msg || "started anyway");
+    };
+    refuses('{"dailyBudget":"invalid"}', { dailyBudget: "invalid" }, "policy.dailyBudget");
+    refuses('{"maxPerPayment":-5}', { maxPerPayment: -5 }, "policy.maxPerPayment");
+    refuses('{"maxPerPayment":true}', { maxPerPayment: true }, "policy.maxPerPayment");
+    refuses("a typo'd limit name", { dailyyBudget: 10 }, "policy.dailyyBudget");
+    refuses("allowlist with a non-account", { allowlist: ["not-an-account"] }, "policy.allowlist");
+    refuses("category limit of Infinity", { categories: { infra: { dailyBudget: Infinity } } }, "policy.categories.infra.dailyBudget");
+    refuses("escrow min > max", { escrow: { minReleaseSeconds: 5000, maxReleaseSeconds: 3600 } }, "no window can satisfy");
+    // The valid shapes must keep booting — including the vault files' real one.
+    let fine = true, err = "";
+    try {
+      new PolicyEngine({ maxPerPayment: 5, dailyBudget: 10, defaultPrice: "1", savedByOwner: true, escrow: { maxAmount: 2.5, minReleaseSeconds: 60, maxReleaseSeconds: 604800 }, payeeCategory: { [SELLER]: "infra" }, categories: { infra: { dailyBudget: 4 } } } as any);
+    } catch (e) { fine = false; err = (e as Error).message; }
+    ok("a real vault policy (defaultPrice, escrow, categories) still boots", fine, err);
+  }
+
   console.log(fails ? `\n${fails} FAILURES` : "\nall good");
   process.exit(fails ? 1 : 0);
 };

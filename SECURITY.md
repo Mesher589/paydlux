@@ -764,6 +764,56 @@ in one pass what we could not see in our own green suite. That is the whole
 argument for outside review, and the two High findings here were both in code
 written *as a response to the previous audit*.
 
+## Round five: the production-readiness reckoning (Dec 2026)
+
+Fifth pass asked a different question — not "what is broken" but *"what has to
+be done to be production-ready?"* The answer became
+[`docs/PRODUCTION-READINESS.md`](docs/PRODUCTION-READINESS.md): hard release
+gates instead of a subjective percentage, and the architectural choice the
+whole list hangs on — **non-custodial Paydlux first** (users hold their own
+keys; we supply policy, workflow, and verification), which is what the 2-of-2
+vault already is, rather than hosted infrastructure we have no business
+operating yet. Four items from that list were concrete defects in today's
+code, so they got fixed and pinned in this commit rather than parked in the
+roadmap:
+
+- **§1.1 — parked approvals expired out of the budget.** The reservation TTL
+  is five minutes; a human asleep for six was treated as a failure, freeing
+  the money for a second purchase a later double approval would spend twice.
+  Reservations now have a lifecycle: `park(handle)` holds the budget with no
+  expiry until a definitive decision arrives, `decide(handle)` gives it a
+  grace window (the ledger takes over counting an approval; a denial returns
+  the budget shortly, never instantly, because settlement can trail the
+  report). `paydlux_payment_status` drives the transition. The old
+  round-4 rule (parked keeps its reservation) becomes a special case of the
+  honest one: *a timeout is never a failure.*
+- **§1.3 — `PolicyEngine.update()` validated numbers; the constructor did
+  not.** A malformed limit loaded from the vault file at boot (`dailyBudget:
+  "invalid"`) merged in silently. The constructor now REFUSES to build: bad
+  numbers, bad allowlists, contradictory escrow windows, and unknown
+  field-names (a typo'd limit reads as absent) all stop the service with a
+  message naming the field. update() keeps sanitizing, because a live
+  rule-push must not kill a running seller; boot has no such excuse.
+- **§2.2 — the seller CLI's `loadVault()` comment promised it refused
+  world-readable key files; the code never checked.** It now does, same rule
+  as the MCP loader: mode bits readable by others → refuse, name the file,
+  suggest `chmod 600`.
+- **§4.1 — the network response cap counted JavaScript string length, not
+  bytes.** A multibyte body fit more through the cap than it claimed (120
+  UTF-8 bytes read as 60 "characters"), and per-chunk string concatenation
+  corrupted characters that span chunk boundaries. The transport now
+  accumulates Buffers, counts real bytes, decodes once, and REJECTS
+  explicitly at the cap — a truncated body never arrives labelled 200. Pinned
+  by a test server that writes one byte at a time.
+
+The rest of the roadmap is true work, not bugfixes: durable reservations
+(SQLite/Postgres), on-chain signer-config verification, escrow-key isolation
+and rotation drills, restart-surviving payment state, per-operation-type
+accounting fixtures, monitoring, and the human pen test. The gates and their
+current pass/fail state are in the doc; the auditor's verdict stands as
+written there — promising architecture, spending enforcement nearly closed,
+operational resilience not yet established.
+
 ## Safe harbour
 
 Research done in good faith against testnet, following this policy, is

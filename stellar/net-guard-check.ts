@@ -128,6 +128,20 @@ const main = async () => {
   const srv = createServer((req, res) => {
     hits.push(`${req.method} ${req.url}`);
     if (req.url === "/moved") { res.writeHead(302, { location: "http://127.0.0.1:1/admin" }); res.end(); return; }
+    if (req.url === "/multibyte") {
+      // 60 "é" = 120 bytes but 60 UTF-16 code units; written ONE BYTE AT A
+      // TIME so every character is split across two data events (4.1).
+      const body = Buffer.from("é".repeat(60), "utf8");
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      let i = 0;
+      const tick = () => {
+        if (i >= body.length) return res.end();
+        res.write(body.subarray(i, i + 1)); i += 1;
+        setImmediate(tick);
+      };
+      tick();
+      return;
+    }
     let body = "";
     req.on("data", (c) => body += c);
     req.on("end", () => {
@@ -150,6 +164,20 @@ const main = async () => {
     ok("response headers are readable the fetch way", !!pay && pay.includes("maxAmountRequired"), String(pay));
     const moved = await guardedFetch(base + "/moved", {}, { allowPrivate: true });
     ok("a 302 is an ANSWER, never chased", moved.status === 302 && hits.length === 2, `status ${moved.status}, server hits ${hits.length}`);
+  }
+
+  {
+    // 4.1 (round-5): the cap is BYTES. 120 bytes of multibyte text under a
+    // 200-byte cap must arrive intact even when every character is split
+    // across chunk boundaries (old code decoded per-chunk → U+FFFD garbage),
+    // and the same body under a 100-byte cap must REJECT — the old string
+    // counter saw "60" and waved 120 real bytes through.
+    const big = await guardedFetch(base + "/multibyte", {}, { allowPrivate: true, maxBytes: 200 });
+    const txt = await big.text();
+    ok("multibyte body split across chunks decodes exactly", txt === "é".repeat(60), JSON.stringify(txt.slice(0, 40)));
+    let reason = "";
+    try { await guardedFetch(base + "/multibyte", {}, { allowPrivate: true, maxBytes: 100 }); } catch (e) { reason = (e as Error).message; }
+    ok("byte cap fires where the old char-count cap slept", /exceeded the 100-byte cap/.test(reason), reason || "accepted 120 bytes under a 100-byte cap");
   }
   srv.close();
 

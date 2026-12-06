@@ -63,6 +63,8 @@ export type Policy = {
    * state a window, and it must be inside [60s, 7 days] unless tightened here.
    */
   escrow?: BuyerEscrowPolicy;
+  /** CLI marker: the human (not a demo) set these numbers — see cli.ts sell. */
+  savedByOwner?: boolean;
 };
 
 export const DEFAULT_POLICY: Policy = {
@@ -99,6 +101,41 @@ export class PolicyEngine {
   policy: Policy;
 
   constructor(policy: Partial<Policy> = {}) {
+    // 1.3 (round-5 roadmap): a JSON config file does not get to smuggle a
+    // broken security number past update(). update() SANITIZES because a live
+    // rule-push must not kill a running seller; the CONSTRUCTOR refuses,
+    // because a malformed limit at boot time must stop the payment service,
+    // not silently become a different one. `{"dailyBudget": "invalid"}` once
+    // meant "no ceiling" — a string compared with > is never true.
+    const die = (field: string, v: unknown, want: string): never => {
+      throw new Error(`policy.${field}: expected ${want}, got ${JSON.stringify(v)} — refusing to start with an unverifiable limit`);
+    };
+    const numOk = (v: unknown, min: number) => { const n = Number(v); return typeof v !== "boolean" && v !== null && v !== "" && Number.isFinite(n) && n >= min; };
+    for (const field of ["maxPerPayment", "dailyBudget", "maxMandateTtl"] as const)
+      if ((policy as any)[field] !== undefined && !numOk((policy as any)[field], 0.0000001)) die(field, (policy as any)[field], "a positive finite number");
+    if (policy.maxLiveMandates !== undefined && !numOk(policy.maxLiveMandates, 1)) die("maxLiveMandates", policy.maxLiveMandates, "a positive integer");
+    for (const list of ["allowlist", "denylist"] as const)
+      if (policy[list] !== undefined && (!Array.isArray(policy[list]) || !policy[list].every(isAccount)))
+        die(list, policy[list], "an array of Stellar account ids");
+    if (policy.payeeCategory !== undefined && (!policy.payeeCategory || Object.keys(policy.payeeCategory).some((a) => !isAccount(a))))
+      die("payeeCategory", policy.payeeCategory, "an object keyed by Stellar account ids");
+    if (policy.categories !== undefined) {
+      for (const [name, c] of Object.entries(policy.categories ?? {}))
+        for (const field of ["maxPerPayment", "dailyBudget"] as const)
+          if ((c as any)?.[field] !== undefined && !numOk((c as any)[field], 0.0000001)) die(`categories.${name}.${field}`, (c as any)[field], "a positive finite number");
+    }
+    if (policy.escrow !== undefined) {
+      const e: any = policy.escrow;
+      if (!e || typeof e !== "object") die("escrow", e, "an object");
+      if (e.maxAmount !== undefined && !numOk(e.maxAmount, 0.0000001)) die("escrow.maxAmount", e.maxAmount, "a positive finite number");
+      if (e.minReleaseSeconds !== undefined && !numOk(e.minReleaseSeconds, 0)) die("escrow.minReleaseSeconds", e.minReleaseSeconds, "a finite number >= 0");
+      if (e.maxReleaseSeconds !== undefined && !numOk(e.maxReleaseSeconds, 0.0000001)) die("escrow.maxReleaseSeconds", e.maxReleaseSeconds, "a positive finite number");
+      if (e.minReleaseSeconds !== undefined && e.maxReleaseSeconds !== undefined && Number(e.minReleaseSeconds) > Number(e.maxReleaseSeconds))
+        die("escrow", e, "minReleaseSeconds <= maxReleaseSeconds (no window can satisfy both)");
+    }
+    // Unknown keys: an invented limit name is a typo that reads as absent.
+    const known = new Set([...Object.keys(DEFAULT_POLICY), "escrow", "defaultPrice", "savedByOwner"]);
+    for (const k of Object.keys(policy)) if (!known.has(k)) die(k, (policy as any)[k], "a known policy field");
     this.policy = { ...DEFAULT_POLICY, ...policy };
   }
 
@@ -303,7 +340,7 @@ function positive(v: unknown, fallback: number): number {
  * refusal costs no budget at all.
  */
 export class ReservationBook {
-  private held = new Map<string, { key: string; amount: number; exp: number }>();
+  private held = new Map<string, { key: string; amount: number; exp: number; handle?: string }>();
   private seq = 0;
 
   constructor(public ttlMs = 5 * 60_000) {}
@@ -342,5 +379,39 @@ export class ReservationBook {
   /** Give the budget back the moment a payment is known to have failed. */
   release(id: string | null): void {
     if (id) this.held.delete(id);
+  }
+
+  /**
+   * 1.1 (round-5 roadmap): a PARKED approval outlives the TTL on purpose.
+   * A payment awaiting the human is settled nowhere: the ledger does not know
+   * it, and "the human has not answered in five minutes" is not a failure —
+   * auto-releasing it let a second purchase take the same budget while the
+   * first was still pending approval, and a double approval doubled the spend.
+   * So a parked reservation keeps its budget held with NO expiry until a
+   * definitive outcome arrives (decide()); if the client never returns to ask,
+   * the budget stays tight — the conservative direction. Only a bounded number
+   * of reservations can exist against one day's budget anyway, so parked money
+   * cannot starve the budget beyond the budget itself.
+   */
+  park(id: string | null, handle: string): void {
+    if (!id) return;
+    const r = this.held.get(id);
+    if (!r) return;
+    r.exp = Infinity;
+    r.handle = handle;
+  }
+
+  /**
+   * A definitive decision (approved or denied) arrived for this handle. The
+   * reservation now gets a normal TTL starting NOW: an approval gives the
+   * ledger a grace window to catch up and take over counting; a denial gives
+   * the budget back shortly — never instantly, because the seller's gateway
+   * may settle the tx after reporting. Unknown handle → nothing (parked
+   * reservations never expire on their own).
+   */
+  decide(handle: string, now: number = Date.now()): boolean {
+    for (const [, r] of this.held)
+      if (r.handle === handle && r.exp === Infinity) { r.exp = now + this.ttlMs; r.handle = undefined; return true; }
+    return false;
   }
 }

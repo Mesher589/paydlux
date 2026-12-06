@@ -79,6 +79,11 @@ export function loadVault(path = resolve(process.cwd(), arg("file") ?? VAULT_FIL
   if (!existsSync(path)) {
     bad(`no vault here. Run:  paydlux setup`);
   }
+  // 2.2 (round-5): the comment always promised this; now the code does it too,
+  // with the same rule as the MCP loader and agent-config. A key file another
+  // user can read is already compromised — reading it here only adds a signer.
+  const mode = statSync(path).mode & 0o777;
+  if (mode & 0o077) bad(`${path} is readable/writable by others (mode ${mode.toString(8)}). Fix it first:  chmod 600 ${path}`);
   const data = JSON.parse(readFileSync(path, "utf8"));
   if (!data.keys?.principal) bad(`${path} has no keys.principal — it is not a Paydlux vault file`);
   return { path, data };
