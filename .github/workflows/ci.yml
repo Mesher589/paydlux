@@ -45,6 +45,8 @@ jobs:
           # Every key is generated fresh per run and deleted after.
           npx tsx stellar/ci-fixture.ts
           npx tsx stellar/mcp-check.ts
+          # durable payment state (P0.1): restart recovery through the real server
+          npx tsx stellar/payment-store-e2e-check.ts
           rm -f "$PAYDLUX_CHECK_VAULT"
       - name: approval summary vs signed bytes divergence (phone decoder)
         run: npx tsx phone-app/divergence-check.ts

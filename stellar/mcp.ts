@@ -28,6 +28,7 @@ import { StellarVault, assetMatches, type Network } from "./vault.ts";
 import { PaydluxAgent, type PayResponse } from "./agent.ts";
 import { guardedFetch } from "./net-guard.ts";
 import { PolicyEngine, ReservationBook, type Policy } from "./policy.ts";
+import { PaymentStore, IdempotencyConflict, deriveIdemKey } from "./payment-store.ts";
 import { readEscrow, escrowOutcome, pendingEscrows } from "./escrow.ts";
 
 const HOME = "https://paydlux.com";
@@ -314,6 +315,29 @@ export function buildServer(cfg: Cfg): McpServer {
       if (oldest !== undefined) issuedStatus.delete(oldest);
     }
   };
+  // P0.1 — durable payment state and idempotency. The book above is fast
+  // in-process arithmetic; this store is the truth a restart must not erase
+  // (PDLX-INV-13). Opt-in via PAYDLUX_STATE_DB; when configured and it cannot
+  // open, the server REFUSES to start buy-capable — being asked for durable
+  // state and silently downgrading to RAM is exactly the failure class this
+  // whole roadmap exists to end. On open, parked holds and their exact
+  // status URLs are re-seeded: restart no longer loses a pending approval,
+  // and polling a handle still works after the reboot.
+  let store: PaymentStore | null = null;
+  const storePath = process.env.PAYDLUX_STATE_DB;
+  if (storePath && !cfg.readOnly) {
+    try { store = new PaymentStore(storePath); }
+    catch (e) { console.error(`paydlux mcp: PAYDLUX_STATE_DB=${storePath} refused to open — ${(e as Error).message}`); process.exit(1); }
+    let reseeded = 0;
+    for (const p of store.recoverParked()) {
+      const id = book.tryReserve(p.account, p.amount, Number.MAX_SAFE_INTEGER); // already-authorized holds, not new spend
+      if (id !== null) { book.park(id, p.handle); reseeded++; }
+      rememberStatus(p.handle, p.statusUrl);
+    }
+    if (reseeded) console.error(`paydlux mcp: recovered ${reseeded} parked payment(s) from ${storePath}; their budget stays held until decided.`);
+  } else if (!cfg.readOnly) {
+    console.error(`paydlux mcp: WARNING — no PAYDLUX_STATE_DB: reservations and approvals live only in RAM; a restart drops them (roadmap P0.1). Set PAYDLUX_STATE_DB=<path> for durable state.`);
+  }
   const server = new McpServer(
     {
       name: "paydlux",
@@ -473,13 +497,14 @@ export function buildServer(cfg: Cfg): McpServer {
       inputSchema: {
         url: z.string().url().describe("The paid resource, e.g. https://seller.example.com/api/data"),
         body: z.string().optional().describe("Request body; sends POST instead of GET"),
+        purchase_key: z.string().optional().describe("Idempotency key. Retry with the SAME key after a lost response and the original purchase is returned, never a second one. Without a key the identity is derived from url+body+vault, so identical retries are already caught; give each genuinely new purchase its own key."),
       },
       // A payment is a financial action: it is not reversible and, on escrow
       // routes with a buyer key configured, it locks real money. It was
       // annotated destructiveHint: false until the Dec 2026 audit called that
       // out (PDX-09) — clients route on these hints.
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-    }, async ({ url, body }) => {
+    }, async ({ url, body, purchase_key }) => {
       // PDX-11/12 (round-3 audit), enforced INSIDE the buying call:
       //  - The daily budget must cover BOTH funding accounts: vault payments
       //    AND escrow locks created from the buyer account (PAYDLUX_BUYER_SECRET).
@@ -490,6 +515,7 @@ export function buildServer(cfg: Cfg): McpServer {
       //  - Seller status origins are recorded here so paydlux_payment_status
       //    only ever visits URLs this flow actually issued (PDX-14).
       let held: string | null = null;
+      const dctxRef: { v: { paymentId: string; reservationId: string } | null } = { v: null }; // durable store row (P0.1)
       const agent = new PaydluxAgent({
         agentKey: cfg.agentSeed,
         network: cfg.network,
@@ -540,6 +566,26 @@ export function buildServer(cfg: Cfg): McpServer {
           held = book.tryReserve(v.address, t.amount, room);
           if (held === null)
             return `daily_budget: ${t.amount} would exceed today's remaining ${Math.max(0, room - book.reserved(v.address)).toFixed(2)} once in-flight purchases (${book.reserved(v.address).toFixed(2)} reserved) are counted`;
+          // P0.1 idempotency: with a durable store, every purchase gets a
+          // record BEFORE anything moves. Same key + same payload = the
+          // original purchase is reported back, never a second one (a retry
+          // after a lost response is the normal way money gets doubled).
+          // Same key + different payload = a client bug or a replay: refuse.
+          if (store) {
+            const key = purchase_key ?? deriveIdemKey(url, body, v.address);
+            try {
+              const r = store.beginBuy({ idemKey: key, payloadSeed: `${url}\n${body ?? ""}\n${v.address}`, account: v.address, amount: t.amount, asset: v.token.code, url });
+              if (r.duplicate) {
+                book.release(held); held = null;
+                return `duplicate_purchase: this purchase already exists (${r.payment.id}, state ${r.payment.state}${r.payment.handle ? `, handle ${r.payment.handle}` : ""}) — the original was returned instead of buying twice. Poll paydlux_payment_status for it, or use a new purchase_key for a genuinely new purchase.`;
+              }
+              dctxRef.v = { paymentId: r.paymentId, reservationId: r.reservationId };
+            } catch (e) {
+              book.release(held); held = null;
+              if (e instanceof IdempotencyConflict) return `idempotency_conflict: ${e.message}`;
+              return `payment store error: ${(e as Error).message}`;
+            }
+          }
           return null;
         },
       });
@@ -556,14 +602,27 @@ export function buildServer(cfg: Cfg): McpServer {
       // denied, the TTL frees it minutes later. Over-counting a denial for a
       // few minutes tightens the budget — releasing a pending one loosens it.
       if (!keepReservation(res)) book.release(held);
+      // Mirror the outcome into the durable store (P0.1). A definitive
+      // failure frees the durable reservation too — durability must not turn
+      // failures into permanent holds.
+      if (store && dctxRef.v) {
+        if (!keepReservation(res)) {
+          store.transition(dctxRef.v!.paymentId, "FAILED_DEFINITIVE", ["RECEIVED", "VALIDATED", "RESERVED"], { result_json: JSON.stringify({ reason: res.reason ?? res.error ?? null }) });
+          store.release(dctxRef.v!.reservationId);
+        }
+        if (res.ok && res.tx) {
+          store.transition(dctxRef.v!.paymentId, "SUBMITTED", ["RECEIVED", "VALIDATED", "RESERVED"]);
+          store.transition(dctxRef.v!.paymentId, "CONFIRMED", ["SUBMITTED"], { tx_hash: String(res.tx) });
+        }
+      }
       // PDX-14: only this exact status URL, for this exact handle, is pollable.
       rememberStatus(res.handle, res.statusUrl);
       const needsApproval = !res.ok && (res.handle || res.statusUrl);
-      // 1.1 (round-5): a parked approval OUTLIVES the TTL — "the human has not
-      // answered in five minutes" is not a failure, and freeing the budget
-      // while the payment is still pending lets a second buy take the same
-      // room. It stays held until paydlux_payment_status reports a decision.
       if (needsApproval && res.handle) book.park(held, res.handle);
+      if (store && dctxRef.v && needsApproval && res.handle) {
+        store.setHandle(dctxRef.v!.paymentId, res.handle, res.statusUrl);          // durable park: no expiry
+        store.transition(dctxRef.v!.paymentId, "AWAITING_APPROVAL", ["RECEIVED"]);
+      }
       return text({
         ok: res.ok,
         status: res.status,
@@ -622,6 +681,14 @@ export function buildServer(cfg: Cfg): McpServer {
       // an approved payment within the grace window; a denial's budget returns
       // shortly, never instantly, because settlement can trail the report.
       if (handle) book.decide(handle);
+      // Durable mirror: the same decision closes the store row. Approved
+      // (a record carrying a tx is the only proof we accept) settles toward
+      // CONFIRMED; anything else reported as definitive is DENIED. Grace on
+      // both, because settlement can trail the seller's report either way.
+      if (store && handle) {
+        const hasTx = !!(rec as any)?.tx || !!(rec as any)?.tx_hash || !!(rec as any)?.transaction;
+        store.decide(handle, hasTx ? 600_000 : 300_000, hasTx ? "CONFIRMED" : "DENIED");
+      }
       return text({ ok: true, decision: rec });
     });
   }

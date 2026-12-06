@@ -34,6 +34,12 @@ This backlog turns `PRODUCTION-SPEC.md` into implementation work. Priority is ba
 >   cap that rejects rather than truncating (4376204; adversarial corpus in
 >   `stellar/net-guard-check.ts`, in CI since ae74f01). NOT done: granular
 >   connect/header timeouts, response schema validation, custom-fetch bypass review.
+> - **P0.1 — DONE for single-instance mode:** durable payments/reservations
+>   (`stellar/payment-store.ts`, `PAYDLUX_STATE_DB`), idempotency with
+>   conflict refusal, restart recovery of parked approvals re-seeded into the
+>   budget AND into the exact status-URL grant — pinned by unit + real-server
+>   e2e suites in CI. Reconciliation ENGINE for `UNKNOWN` outcomes is
+>   scheduled work (P1.3).
 > - **P1.4 — partial:** CI runs typecheck + all adversarial suites + secret
 >   scan. NOT done: testing the published npm artifact, lockfile audit +
 >   Dependabot, signed releases.
@@ -44,15 +50,25 @@ This backlog turns `PRODUCTION-SPEC.md` into implementation work. Priority is ba
 
 ### P0.1 Durable payment state and idempotency
 
-- [ ] Introduce a `PaymentStore` abstraction.
-- [ ] Persist payment IDs, handles, exact status URLs, transaction hashes, state transitions and idempotency keys.
-- [ ] Persist reservations and approval decisions.
-- [ ] Recover pending and `UNKNOWN` payments on startup.
-- [ ] Refuse duplicate idempotency keys with conflicting request payloads.
-- [ ] Reconcile before retrying an ambiguous transaction submission.
-- [ ] Add crash/restart tests at every transition.
+_(implemented 2026-12-06: `stellar/payment-store.ts` — SQLite/WAL, synchronous
+FULL, 0600, single-writer heartbeat; wired into `paydlux_buy` via
+`PAYDLUX_STATE_DB`. Tests: `payment-store-check.ts` (28 adversarial cases,
+incl. a real SIGKILL crash) and `payment-store-e2e-check.ts` (a real MCP
+server boots against a dead process's store, recovers the parked approval,
+polling works after reboot, path substitution still refused) — both in CI._
 
-**Acceptance:** Restarting any customer-operated process does not lose a pending approval or create a duplicate payment.
+- [x] Introduce a `PaymentStore` abstraction.
+- [x] Persist payment IDs, handles, exact status URLs, transaction hashes, state transitions and idempotency keys.
+- [x] Persist reservations and approval decisions.
+- [x] Recover pending and `UNKNOWN` payments on startup.
+- [x] Refuse duplicate idempotency keys with conflicting request payloads.
+- [ ] Reconcile before retrying an ambiguous transaction submission.
+      (`UNKNOWN` is modelled as non-terminal and holds its reservation; the
+      reconciliation engine that fills it in is scheduled work, P1.3.)
+- [x] Add crash/restart tests at every transition. (clean close, SIGKILL,
+      reopen-and-replay; the UNKNOWN transition is tested at state level.)
+
+**Acceptance:** Restarting any customer-operated process does not lose a pending approval or create a duplicate payment. — **met for the single-instance mode; see tests above.**
 
 ### P0.2 Atomic spending reservations
 
