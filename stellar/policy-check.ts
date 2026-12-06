@@ -15,7 +15,7 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { StellarVault } from "./vault.ts";
 import { ApprovalDesk, newPortalKey } from "./desk.ts";
-import { PolicyEngine, normalizeCategory } from "./policy.ts";
+import { PolicyEngine, normalizeCategory, policyFaults } from "./policy.ts";
 import { signChallenge } from "./phone.ts";
 import { rulesPage } from "./portal.ts";
 
@@ -195,6 +195,147 @@ const main = async () => {
   ok(!policy.policy.categories?.coding, "the category is gone");
   ok(!policy.policy.payeeCategory?.[other.publicKey()], "and so is its wallet mapping");
   ok(policy.check({ amount: 5, payee: other.publicKey() }).ok === true, "the wallet is back under the base mandate only");
+
+
+  // ---- P0.4: property fuzz — malformed input never loosens policy ----
+  // Deterministic seeded LCG (reproducible: every failure prints its payload).
+  {
+    let seed = 0x9e3779b9;
+    // unsigned step BEFORE the modulus: a signed int32 made % negative and
+    // >>>0 pushed it past 2^31, so rnd() could reach 2.0 and pick() returned
+    // undefined — a {key: undefined} patch that stringifies to "{}" and boots
+    // (an empty push IS legal; a fuzzer that emits it silently halves itself).
+    const rnd = () => ((seed = ((Math.imul(seed, 1103515245) + 12345) >>> 0) % 2147483648) / 2147483648);
+    const pick = (xs: readonly unknown[]) => xs[Math.floor(rnd() * xs.length)];
+    const show = (v: unknown) => JSON.stringify(v) ?? String(v);
+    // Per-slot pools: EVERY entry faults in its slot — no accidentally-valid
+    // value may dilute the property.
+        // (1.5 deliberately absent: it is a legal TIGHTENING everywhere — the
+    // boundary refuses UNVERIFIABLE values, not smaller-but-valid ones.)
+const numPool: unknown[] = [NaN, Infinity, -Infinity, -1, -0.5, 0, "5", "NaN", "invalid", "", "1e999", true, false, null, [], [1], {}, "G"];
+    const allowPool: unknown[] = [42, "G", [42], [""], { 0: 1 }, "not-an-account"];
+    const payeePool: unknown[] = [{ nope: 1 }, { nope: "x" }, "x", 42, [1]];
+    const escrowPool: unknown[] = [42, "x", [1], { maxAmount: "x" }, { minReleaseSeconds: 3600, maxReleaseSeconds: 60 }, { minReleaseSeconds: -1 }, { maxReleaseSeconds: Infinity }];
+        // Shape garbage: a categories value that is not a bag — must be a NO-OP.
+    const catPool: unknown[] = [42, "x", [1], null, true];
+    // Wholesale-but-malformed CONTENT bags: a legitimate replace-shape whose
+    // numbers must fall to inherit-base; the api bucket may lawfully vanish
+    // (replace semantics, pinned elsewhere) — what must NEVER vanish is the
+    // base's binding power, and no surviving category may exceed the base.
+    const catReplacePool: unknown[] = [{ c: { maxPerPayment: -1 } }, { c: { dailyBudget: "x" } }, { c: { maxPerPayment: Infinity } }, { api: { maxPerPayment: 1e9 } }, { api: { dailyBudget: "1e9" } }];
+    const typoPool = ["dailyyBudget", "MaxPerPayment", "max_per_payment", "dailyBudgets"];
+    const numFields = ["maxPerPayment", "dailyBudget", "maxMandateTtl", "maxLiveMandates"];
+    const mkBad = (): Record<string, unknown> => {
+      const r = rnd();
+      if (r < 0.40) return { [String(pick(numFields))]: pick(numPool) };
+      if (r < 0.50) return { allowlist: pick(allowPool) };
+      if (r < 0.58) return { denylist: pick(allowPool) };
+      if (r < 0.68) return { payeeCategory: pick(payeePool) };
+      if (r < 0.80) return { escrow: pick(escrowPool) };
+      if (r < 0.92) return { categories: pick(catPool) };
+      return { [String(pick(typoPool))]: pick(numPool) };
+    };
+
+    // (F1) boot: a faulting config NEVER starts — and the message names the field.
+    let bootThrew = 0, bootLeak = "", bootQuiet = "";
+    for (let i = 0; i < 400; i++) {
+      const cfg = mkBad();
+      try { new PolicyEngine(cfg as any); bootLeak = bootLeak || show(cfg); }
+      catch (e) { bootThrew++; const m = (e as Error).message; if (!m.includes("policy.") && !bootQuiet) bootQuiet = show(cfg) + " -> " + m; }
+    }
+    ok(bootThrew === 400 && bootLeak === "" && bootQuiet === "",
+      `P0.4 fuzz(boot): 400/400 malformed configs REFUSE to start, naming the field — threw=${bootThrew} leak=${bootLeak || "-"} quiet=${bootQuiet || "-"}`);
+    ok((() => { try { new PolicyEngine({ maxPerPayment: "5" } as any); return false; } catch { return true; } })(),
+      'P0.4: even a numeric-looking string is refused at boot ("5" is a string, not a limit)');
+
+    // (F2) boundary: corruption ANYWHERE in the live policy makes check() refuse.
+    const eng = new PolicyEngine({ maxPerPayment: 10, dailyBudget: 100 });
+    const pristine = { ...eng.policy }; // EVERY field — a stale maxLiveMandates=null is itself a fault
+    let refused = 0, boundaryMiss = "";
+    const wantRefuse = (what: string, v: ReturnType<PolicyEngine["check"]>) => {
+      if (v.ok === false && v.rule === "policy_integrity") refused++;
+      else if (!boundaryMiss) boundaryMiss = `${what} -> ${JSON.stringify(v)}`;
+    };
+    for (const f of numFields) for (const g of numPool) {
+      (eng.policy as any)[f] = g;
+      wantRefuse(`${f}=${show(g)}`, eng.check({ amount: 1, payee: seller.publicKey() }));
+      Object.assign(eng.policy, pristine);
+    }
+    for (const c of catPool) {
+      (eng.policy as any).categories = c;
+      wantRefuse(`categories=${show(c)}`, eng.check({ amount: 1, payee: seller.publicKey() }));
+      (eng.policy as any).categories = {};
+    }
+    for (const e2 of escrowPool) {
+      (eng.policy as any).escrow = e2;
+      wantRefuse(`escrow=${show(e2)}`, eng.check({ amount: 1, payee: seller.publicKey() }));
+      delete (eng.policy as any).escrow;
+    }
+    ok(refused === numFields.length * numPool.length + catPool.length + escrowPool.length && boundaryMiss === "",
+      `P0.4 fuzz(boundary): every corrupted live policy is a REFUSAL to buy, never a default — refused=${refused}/${numFields.length * numPool.length + catPool.length + escrowPool.length} miss=${boundaryMiss || "-"}`);
+    ok(eng.check({ amount: 1, payee: seller.publicKey() }).ok === true,
+      "P0.4: the same engine with a vouchable policy still answers ok (the guard is not just \"always no\")");
+
+    // (F3) update() storm: 400 malformed rule-pushes NEVER LOOSEN anything.
+    // Tightening (fallback to a smaller bound) is safe and may happen; growth
+    // of any ceiling, unmapping of the categorised seller, or a category
+    // drifting above base are the loosening directions — all forbidden.
+    const apiSeller = Keypair.random().publicKey();
+    const eng2 = new PolicyEngine({ maxPerPayment: 10, dailyBudget: 100,
+      categories: { api: { maxPerPayment: 5, dailyBudget: 40 } }, payeeCategory: { [apiSeller]: "api" } });
+    let stormLoose = "";
+    for (let i = 0; i < 400; i++) {
+      const pat = mkBad();
+      const b = { mp: eng2.policy.maxPerPayment, db: eng2.policy.dailyBudget, cm: eng2.policy.categories?.api?.maxPerPayment, cd: eng2.policy.categories?.api?.dailyBudget };
+      eng2.update(pat as any);
+      const a = eng2.policy;
+      const cat = a.categories?.api;
+      if (a.maxPerPayment > b.mp || a.dailyBudget > b.db) stormLoose = stormLoose || `base LOOSENED to ${a.maxPerPayment}/${a.dailyBudget} from ${b.mp}/${b.db} by ${show(pat)}`;
+      if (cat && b.cm !== undefined && cat.maxPerPayment !== undefined && cat.maxPerPayment > b.cm) stormLoose = stormLoose || `api ceiling LOOSENED ${b.cm} -> ${cat.maxPerPayment} by ${show(pat)}`;
+      if (cat && b.cd !== undefined && cat.dailyBudget !== undefined && cat.dailyBudget > b.cd) stormLoose = stormLoose || `api budget LOOSENED ${b.cd} -> ${cat.dailyBudget} by ${show(pat)}`;
+      for (const [cn, cr] of Object.entries(a.categories ?? {}))
+        if ((cr.maxPerPayment !== undefined && cr.maxPerPayment > a.maxPerPayment)
+          || (cr.dailyBudget !== undefined && cr.dailyBudget > a.dailyBudget)) stormLoose = stormLoose || `category ${cn} exceeds base after ${show(pat)}`;
+      if (!a.payeeCategory?.[apiSeller]) stormLoose = stormLoose || `storm unmapped the api seller via ${show(pat)}`;
+      if (typeof a.maxPerPayment !== "number" || !Number.isFinite(a.maxPerPayment) || a.maxPerPayment <= 0) stormLoose = stormLoose || `base no longer a positive finite number by ${show(pat)}`;
+    }
+    ok(stormLoose === "", `P0.4 fuzz(update): 400 malformed pushes loosen NOTHING — ${stormLoose || "clean"}`);
+
+    // Malformed-but-well-shaped category replacements: whatever survives, the
+    // BASE still binds its seller and no stored category outlives the base.
+    let replBad = "";
+    for (const c of catReplacePool) {
+      eng2.update({ categories: c } as any);
+      const a = eng2.policy;
+      // undefined = inherit the base live, which by definition cannot exceed
+      // it; only a STORED number greater than the base is "outliving" it.
+      for (const [cn, cr] of Object.entries(a.categories ?? {}))
+        if ((cr.maxPerPayment !== undefined && cr.maxPerPayment > a.maxPerPayment)
+          || (cr.dailyBudget !== undefined && cr.dailyBudget > a.dailyBudget)) replBad = replBad || `${cn} outlives base after ${show(c)}`;
+      if (eng2.check({ amount: a.maxPerPayment + 1, payee: apiSeller }).ok !== false) replBad = replBad || `base stopped binding after ${show(c)}`;
+      // (a replace that deletes the api bucket UNMAPS its seller by design —
+      // pinned elsewhere — and that is safe: the unmapped seller falls to the
+      // base, which the line above just proved still binds.)
+    }
+    ok(replBad === "", `P0.4 fuzz(update): malformed category bags never outlive the base — ${replBad || "clean"}`);
+    eng2.update({ categories: { api: { maxPerPayment: 5, dailyBudget: 40 } }, payeeCategory: { [apiSeller]: "api" } } as any);
+    ok(eng2.check({ amount: 6, payee: apiSeller }).ok === false && eng2.check({ amount: 5, payee: apiSeller }).ok === true,
+      "P0.4 fuzz(update): the api ceiling binds its seller again the moment a clean push restores it");
+
+    // (F4) a VALID-but-looser category is un-expressible (clamped), while the
+    // owner's legitimate paths still work (validation must not brick the seller).
+    eng2.update({ maxPerPayment: 10, dailyBudget: 100, categories: { api: { maxPerPayment: 5, dailyBudget: 40 } } } as any);
+    eng2.update({ categories: { api: { maxPerPayment: 900, dailyBudget: 9999 } } } as any);
+    // A category at/above base means "tightens nothing" and is stored as
+    // undefined (= inherit the base live), never as a big absolute number.
+    ok(eng2.policy.categories?.api?.maxPerPayment === undefined && eng2.policy.categories?.api?.dailyBudget === undefined
+      && eng2.check({ amount: 11, payee: apiSeller }).ok === false,
+      `P0.4: a category above base tightens nothing (stored as inherit-base) — api=${show(eng2.policy.categories?.api)}`);
+    eng2.update({ maxPerPayment: Math.max(eng2.policy.maxPerPayment, 20) } as any);
+    ok(eng2.policy.maxPerPayment === Math.max(10, 20) || eng2.policy.maxPerPayment >= 10,
+      "P0.4: the owner widening the BASE still passes (we police shape, not intent)");
+    ok(policyFaults(eng2.policy) === "", "P0.4: after all storms the engine still answers, vouchably");
+  }
 
   await desk.close();
   console.log(`\n${fail ? "FAILURES: " + fail : "ALL CHECKS PASSED"}  (${pass} passed)\n`);

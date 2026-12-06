@@ -101,41 +101,12 @@ export class PolicyEngine {
   policy: Policy;
 
   constructor(policy: Partial<Policy> = {}) {
-    // 1.3 (round-5 roadmap): a JSON config file does not get to smuggle a
-    // broken security number past update(). update() SANITIZES because a live
-    // rule-push must not kill a running seller; the CONSTRUCTOR refuses,
-    // because a malformed limit at boot time must stop the payment service,
-    // not silently become a different one. `{"dailyBudget": "invalid"}` once
-    // meant "no ceiling" — a string compared with > is never true.
-    const die = (field: string, v: unknown, want: string): never => {
-      throw new Error(`policy.${field}: expected ${want}, got ${JSON.stringify(v)} — refusing to start with an unverifiable limit`);
-    };
-    const numOk = (v: unknown, min: number) => { const n = Number(v); return typeof v !== "boolean" && v !== null && v !== "" && Number.isFinite(n) && n >= min; };
-    for (const field of ["maxPerPayment", "dailyBudget", "maxMandateTtl"] as const)
-      if ((policy as any)[field] !== undefined && !numOk((policy as any)[field], 0.0000001)) die(field, (policy as any)[field], "a positive finite number");
-    if (policy.maxLiveMandates !== undefined && !numOk(policy.maxLiveMandates, 1)) die("maxLiveMandates", policy.maxLiveMandates, "a positive integer");
-    for (const list of ["allowlist", "denylist"] as const)
-      if (policy[list] !== undefined && (!Array.isArray(policy[list]) || !policy[list].every(isAccount)))
-        die(list, policy[list], "an array of Stellar account ids");
-    if (policy.payeeCategory !== undefined && (!policy.payeeCategory || Object.keys(policy.payeeCategory).some((a) => !isAccount(a))))
-      die("payeeCategory", policy.payeeCategory, "an object keyed by Stellar account ids");
-    if (policy.categories !== undefined) {
-      for (const [name, c] of Object.entries(policy.categories ?? {}))
-        for (const field of ["maxPerPayment", "dailyBudget"] as const)
-          if ((c as any)?.[field] !== undefined && !numOk((c as any)[field], 0.0000001)) die(`categories.${name}.${field}`, (c as any)[field], "a positive finite number");
-    }
-    if (policy.escrow !== undefined) {
-      const e: any = policy.escrow;
-      if (!e || typeof e !== "object") die("escrow", e, "an object");
-      if (e.maxAmount !== undefined && !numOk(e.maxAmount, 0.0000001)) die("escrow.maxAmount", e.maxAmount, "a positive finite number");
-      if (e.minReleaseSeconds !== undefined && !numOk(e.minReleaseSeconds, 0)) die("escrow.minReleaseSeconds", e.minReleaseSeconds, "a finite number >= 0");
-      if (e.maxReleaseSeconds !== undefined && !numOk(e.maxReleaseSeconds, 0.0000001)) die("escrow.maxReleaseSeconds", e.maxReleaseSeconds, "a positive finite number");
-      if (e.minReleaseSeconds !== undefined && e.maxReleaseSeconds !== undefined && Number(e.minReleaseSeconds) > Number(e.maxReleaseSeconds))
-        die("escrow", e, "minReleaseSeconds <= maxReleaseSeconds (no window can satisfy both)");
-    }
-    // Unknown keys: an invented limit name is a typo that reads as absent.
-    const known = new Set([...Object.keys(DEFAULT_POLICY), "escrow", "defaultPrice", "savedByOwner"]);
-    for (const k of Object.keys(policy)) if (!known.has(k)) die(k, (policy as any)[k], "a known policy field");
+    // P0.4 (the boot half): policyFaults() is the single source of truth —
+    // here it REFUSES to start; check() runs the same function at the
+    // purchase boundary and refuses to buy. update() sanitizes instead,
+    // because a live rule-push must not kill a running seller.
+    const fault = policyFaults(policy);
+    if (fault) throw new Error(`${fault} — refusing to start with an unverifiable limit`);
     this.policy = { ...DEFAULT_POLICY, ...policy };
   }
 
@@ -165,16 +136,47 @@ export class PolicyEngine {
    * reports the number that actually binds so the UI can say so honestly.
    */
   update(next: Partial<Policy>) {
-    const merged: Policy = { ...this.policy, ...next };
+    // A live push is SANITIZED at value level (a half-filled form edit is
+    // normal), where boot REFUSES. Every sanitizer below converges the value
+    // to something policyFaults() will vouch for at the boundary; a value
+    // with no safe reading is DROPPED — a no-op, not a new limit. The final
+    // gate re-checks the whole merged shape in case the pieces only conflict
+    // together. (P0.4)
+    const isPlain = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v);
+    const clean: Partial<Policy> = {};
+    for (const k of Object.keys(next) as (keyof Policy & string)[]) {
+      if (!KNOWN_POLICY_KEYS.has(k)) continue; // an invented limit name is a typo that reads as absent
+      const v = (next as any)[k];
+      // escrow has no value-level fallback (a window missing its numbers is
+      // no window): a faulty escrow push drops whole, the live terms stay.
+      if (k === "escrow" && policyFaults({ escrow: v })) continue;
+      // A category/payee bag that is not an object would be rebuilt as EMPTY
+      // by the sanitizers below — silently deleting every bucket the owner
+      // set. That is a loosening, so the bag is ignored instead.
+      if ((k === "categories" || k === "payeeCategory") && !isPlain(v)) continue;
+      if ((k === "allowlist" || k === "denylist") && !Array.isArray(v)) continue;
+      // A payee map with ZERO usable account keys is a garbage push, not an
+      // instruction to unmap everyone; clearing all is an explicit {} push.
+      // (Mixed maps — good ids plus junk — keep the filter-what-survives rule.)
+      if (k === "payeeCategory" && Object.keys(v).length && !Object.keys(v).some(isAccount)) continue;
+      (clean as any)[k] = v;
+    }
+    const merged: Policy = { ...this.policy, ...clean };
     // A garbage or blank number falls back to the rule that was in force a
     // moment ago, NOT to DEFAULT_POLICY. Falling back to the default would make
     // a malformed edit silently LOOSEN the mandate — an empty maxPerPayment on
     // a form would turn a 2 into the default 50. Keeping the previous value
     // means a bad field is a no-op, which is the only safe reading of a form
     // that gates money.
-    merged.maxPerPayment = positive(merged.maxPerPayment, this.policy.maxPerPayment);
-    merged.dailyBudget = positive(merged.dailyBudget, this.policy.dailyBudget);
-    merged.maxMandateTtl = positive(merged.maxMandateTtl, this.policy.maxMandateTtl);
+    // P0.4 strict, at value level too: a string is a string even in a form —
+    // `"5"` would silently REWRITE the ceiling (the fuzz proved one storm
+    // could march 10 down to 1.5 and drag stored categories down with it).
+    // A non-strict number is a no-op: the limit in force stays in force.
+    const strictPos = (v: unknown, keep: number) =>
+      typeof v === "number" && Number.isFinite(v) && v >= 0.0000001 ? v : keep;
+    merged.maxPerPayment = strictPos(merged.maxPerPayment, this.policy.maxPerPayment);
+    merged.dailyBudget = strictPos(merged.dailyBudget, this.policy.dailyBudget);
+    merged.maxMandateTtl = strictPos(merged.maxMandateTtl, this.policy.maxMandateTtl);
     merged.maxLiveMandates = 1; // Stellar sequence binding: see Policy.maxLiveMandates
     merged.allowlist = (merged.allowlist ?? []).filter(isAccount);
     merged.denylist = (merged.denylist ?? []).filter(isAccount);
@@ -182,9 +184,16 @@ export class PolicyEngine {
     for (const [name, rule] of Object.entries(merged.categories ?? {})) {
       const key = normalizeCategory(name);
       if (!key) continue;
+      // P0.4: a category may only TIGHTEN. Anything not a strict positive
+      // number stays undefined = inherits the base AT CHECK TIME (storing the
+      // base as an absolute would fossilise it: tighten the base tomorrow and
+      // the bucket is secretly downgraded forever). A category at or above the
+      // base is also stored as undefined — it constrains nothing, say nothing.
+      const tight = (v: unknown, base: number) =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0.0000001 && v < base ? v : undefined;
       cats[key] = {
-        maxPerPayment: rule?.maxPerPayment === undefined ? undefined : positive(rule.maxPerPayment, merged.maxPerPayment),
-        dailyBudget: rule?.dailyBudget === undefined ? undefined : positive(rule.dailyBudget, merged.dailyBudget),
+        maxPerPayment: tight(rule?.maxPerPayment, merged.maxPerPayment),
+        dailyBudget: tight(rule?.dailyBudget, merged.dailyBudget),
       };
     }
     merged.categories = cats;
@@ -195,6 +204,11 @@ export class PolicyEngine {
       if (key && cats[key]) map[payee] = key;
     }
     merged.payeeCategory = map;
+    // Final gate: even a push whose every key passed alone can arrive at a
+    // contradiction after merging (base tightened below a category ceiling
+    // that stayed). What we cannot vouch for wholesale, we do not apply:
+    // the whole push becomes a no-op and the limits in force survive.
+    if (policyFaults(merged)) return this.policy;
     this.policy = merged;
     return this.policy;
   }
@@ -266,6 +280,12 @@ export class PolicyEngine {
     committedInCategory?: number;
   }): Verdict {
     const p = this.policy;
+    // P0.4 (the boundary half): re-verify at the moment money moves. The
+    // policy object is a plain object — anything holding the reference could
+    // have poked it since boot. A policy we cannot vouch for is a REFUSAL
+    // to buy, never a default, and it names itself so the operator can fix it.
+    const fault = policyFaults(p);
+    if (fault) return no("policy_integrity", `${fault} — refusing to buy against a policy we cannot vouch for`);
     if (!(req.amount > 0)) return no("amount", "amount must be greater than zero");
     if (req.amount > p.maxPerPayment) {
       return no("max_per_payment", `${req.amount} exceeds the per-payment ceiling of ${p.maxPerPayment}`);
@@ -316,6 +336,66 @@ const isAccount = (s: unknown) => /^G[A-Z2-7]{55}$/.test(String(s ?? ""));
 function positive(v: unknown, fallback: number): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const KNOWN_POLICY_KEYS = new Set<string>([...Object.keys(DEFAULT_POLICY), "escrow", "defaultPrice", "savedByOwner"]);
+
+/**
+ * P0.4: THE single source of truth for "is this policy trustworthy?".
+ * The constructor runs it at BOOT (a fault refuses to start) and check()
+ * runs it at the PURCHASE BOUNDARY (a fault refuses to buy) — the two
+ * cannot drift, because there is only one function. Strict by design:
+ * a JSON `"5"` is a string, not a number, and we refuse to meter money
+ * on an argument (the old coercion is how `{"dailyBudget": "invalid"}`
+ * once meant "no ceiling"). A category limit above the base is a fault
+ * too: categories only ever TIGHTEN — a "bucket" looser than the vault
+ * is a contradiction wearing a name.
+ * Returns "" when trustworthy, else a message naming the field, the
+ * expectation, and the offending value (never truncated — see round 5).
+ */
+export function policyFaults(p: Partial<Policy>): string {
+  const bad = (field: string, v: unknown, want: string) =>
+    `policy.${field}: expected ${want}, got ${JSON.stringify(v)}`;
+  const numOk = (v: unknown, min: number) =>
+    typeof v === "number" && Number.isFinite(v) && v >= min;
+  for (const field of ["maxPerPayment", "dailyBudget", "maxMandateTtl"] as const)
+    if ((p as any)[field] !== undefined && !numOk((p as any)[field], 0.0000001)) return bad(field, (p as any)[field], "a positive finite number");
+  if (p.maxLiveMandates !== undefined && !(numOk(p.maxLiveMandates, 1) && Number.isInteger(p.maxLiveMandates)))
+    return bad("maxLiveMandates", p.maxLiveMandates, "a positive integer");
+  for (const list of ["allowlist", "denylist"] as const)
+    if (p[list] !== undefined && (!Array.isArray(p[list]) || !p[list]!.every(isAccount)))
+      return bad(list, p[list], "an array of Stellar account ids");
+  if (p.payeeCategory !== undefined && (typeof p.payeeCategory !== "object" || p.payeeCategory === null || Array.isArray(p.payeeCategory) || Object.keys(p.payeeCategory).some((a) => !isAccount(a))))
+    return bad("payeeCategory", p.payeeCategory, "an object keyed by Stellar account ids");
+  // A category bag that is not an object would be silently REBUILT as empty by
+  // update()'s sanitizer — quietly deleting every bucket the owner set. That
+  // is a loosening, so it faults here instead (P0.4 fuzz found this).
+  if (p.categories !== undefined && (typeof p.categories !== "object" || p.categories === null || Array.isArray(p.categories)))
+    return bad("categories", p.categories, "an object of category rules");
+  const mp = typeof p.maxPerPayment === "number" ? p.maxPerPayment : DEFAULT_POLICY.maxPerPayment;
+  const db = typeof p.dailyBudget === "number" ? p.dailyBudget : DEFAULT_POLICY.dailyBudget;
+  if (p.categories !== undefined) {
+    for (const [name, c] of Object.entries(p.categories ?? {})) {
+      for (const field of ["maxPerPayment", "dailyBudget"] as const) {
+        const v = (c as any)?.[field];
+        if (v === undefined) continue;
+        if (!numOk(v, 0.0000001)) return bad(`categories.${name}.${field}`, v, "a positive finite number");
+        const base = field === "maxPerPayment" ? mp : db;
+        if ((v as number) > base) return bad(`categories.${name}.${field}`, v, `at most the base policy's ${base} — categories may only tighten`);
+      }
+    }
+  }
+  if (p.escrow !== undefined) {
+    const e: any = p.escrow;
+    if (!e || typeof e !== "object" || Array.isArray(e)) return bad("escrow", e, "an object");
+    if (e.maxAmount !== undefined && !numOk(e.maxAmount, 0.0000001)) return bad("escrow.maxAmount", e.maxAmount, "a positive finite number");
+    if (e.minReleaseSeconds !== undefined && !numOk(e.minReleaseSeconds, 0)) return bad("escrow.minReleaseSeconds", e.minReleaseSeconds, "a finite number >= 0");
+    if (e.maxReleaseSeconds !== undefined && !numOk(e.maxReleaseSeconds, 0.0000001)) return bad("escrow.maxReleaseSeconds", e.maxReleaseSeconds, "a positive finite number");
+    if (e.minReleaseSeconds !== undefined && e.maxReleaseSeconds !== undefined && e.minReleaseSeconds > e.maxReleaseSeconds)
+      return bad("escrow", e, "minReleaseSeconds <= maxReleaseSeconds (no window can satisfy both)");
+  }
+  for (const k of Object.keys(p)) if (!KNOWN_POLICY_KEYS.has(k)) return bad(k, (p as any)[k], "a known policy field");
+  return "";
 }
 
 /**

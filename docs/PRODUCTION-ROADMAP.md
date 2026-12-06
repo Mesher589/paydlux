@@ -112,16 +112,42 @@ polling works after reboot, path substitution still refused) — both in CI._
 Horizon (the clawback tx is immutable testnet history) agree on the same
 spend totals in spend-account-check and payment-store-check (16).
 
-### P0.4 Strict policy validation
+### P0.4 Strict policy validation — COMPLETE 2026-12-07
 
-- [ ] Validate configuration in constructor/load path, not only update path.
-- [ ] Reject NaN, infinity, strings, negative amounts, invalid assets and contradictory bounds.
-- [ ] Reject unknown policy fields or version them explicitly.
-- [ ] Ensure categories only tighten base policy.
-- [ ] Validate policy again at the boundary before every purchase.
-- [ ] Add property-based tests proving malformed input never loosens policy.
+- [x] `policyFaults()` is ONE function and is the single source of truth:
+  the constructor runs it at BOOT (a fault refuses to start) and `check()`
+  runs it at the PURCHASE BOUNDARY (a fault returns
+  `rule:"policy_integrity"`, so a policy that was poked after boot cannot
+  buy). The two halves cannot drift — there is nothing to drift between.
+- [x] NaN, ±Infinity, strings (INCLUDING `"5"` — a quoted number is a string,
+  not a limit), booleans, null, arrays, negatives, zero and contradictory
+  bounds (escrow min > max, non-integer maxLiveMandates) all fault, at every
+  level including nested category numbers and escrow fields.
+- [x] Unknown top-level fields fault at boot and are dropped by update() —
+  an invented limit name is a typo, and a typo that reads as "absent" is how
+  a limit disappears.
+- [x] Categories can only TIGHTEN, everywhere: boot refuses a category number
+  above the base; update() stores anything at-or-above base as `undefined`
+  (= inherit the base live), so a loose bucket is un-expressible AND a
+  category never fossilises as an absolute the base later silently
+  downgrades. A bag that is not an object is a fault, not an empty rebuild —
+  the fuzzer found `{categories: 42}` and `{escrow: [1]}` used to boot, and
+  an array-shaped escrow passed at the boundary.
+- [x] update() stays value-level SANITIZE (a live push must not kill a
+  running seller) but is now strict per value: a non-strict number is a
+  no-op — it cannot rewrite 10 into `"5"`.
+- [x] Property fuzz in policy-check (seeded, deterministic, payloads printed
+  on failure): 400 boot configs — all 400 refuse, message names the field;
+  84 boundary corruptions — all 84 refuse, and a vouchable policy still
+  answers ok (the guard is not "always no"); a 400-push update storm —
+  no ceiling loosens, no category outlives the base, the categorised seller
+  stays mapped; malformed-but-well-shaped category replacements — the base
+  always still binds.
 
-**Acceptance:** Any invalid or ambiguous policy prevents buying mode from starting or executing.
+**Acceptance met:** any invalid or ambiguous policy stops buying mode at
+boot, and any policy made invalid afterwards stops it at the boundary.
+policy-check 52/52; typecheck, build, forge 185/185, mcp-check,
+escrow suites, xss, desk-app, store e2e all green.
 
 ### P0.5 On-chain vault verification and key isolation
 
