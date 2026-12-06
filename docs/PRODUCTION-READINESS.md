@@ -5,7 +5,53 @@ Written after four rounds of AI security audit (Dec 2026) and the fifth-round
 production-readiness review that produced this list. Plain language, no code —
 code-level detail lives in SECURITY.md.
 
-## The one decision everything else hangs on
+## The decision (made 2026-12-06)
+
+**Option A — non-custodial — is the foundation. Option B is reserved for
+later, not rejected.** Users keep their funds and keys; Paydlux supplies the
+policy engine, approval workflow, and ledger verification that make
+autonomous spending controlled and verifiable. Hosted infrastructure (B) gets
+its own security boundary, deployment and legal review when — and only when —
+the non-custodial product is established.
+
+The architecture principle that keeps B a future extension rather than a
+rewrite: **one payment protocol, separate execution providers.** Stellar
+non-custodial today; XRPL, EVM, and eventually a hosted provider each behind
+the same policy concepts, payment lifecycle, audit events and SDK — with
+their own signing implementations. Nothing may "accidentally" become a
+production payment route by shipping an adapter prototype.
+
+## Non-negotiables (established 2026-12-06, every change checked against them)
+
+1. **No customer private-key custody.** We never ask for anyone's primary key.
+   (The 2-of-2 vault exists precisely to keep this true while still
+   constraining an agent: the designated signer can never spend alone.)
+2. **User-controlled approval.** The human holds the approval authority.
+3. **Policy enforcement before execution.** No payment path bypasses the
+   spending rules — the reservation happens before the transaction is signed.
+4. **Fail closed.** Policy, ledger verification or approval state that cannot
+   be established = payment blocked. A wrong number that reads safe is worse
+   than no number.
+5. **No hidden custody.** Every signing role and key responsibility is
+   documented in this file and SECURITY.md.
+6. **Independent payment verification.** We never trust an agent's (or a
+   seller's) claim that a payment succeeded — only what the ledger says,
+   parsed from a captured response shape, never an invented one.
+7. **Extensible blockchain adapters.** Stellar first; other networks enter
+   through the same gates, one at a time.
+8. **Separate custody architecture.** Option B, when it comes, gets its own
+   security review — none of A's guarantees transfer automatically.
+
+Development order: (1) non-custodial security foundation — durable
+reservations, accounting completeness, on-chain signer verification, key
+isolation; (2) reliable payment lifecycle — persistent approvals,
+idempotency, crash recovery, reconciliation; (3) user experience — approvals,
+merchant integration, SDK; (4) production deployment — monitoring, external
+pen test, independent audit; (5) further networks, one gate each; (6) Option B
+evaluation.
+
+## The architecture this makes concrete
+
 
 **Option A — non-custodial Paydlux (recommended, and mostly what we already
 are):** users control their own Stellar accounts and approval keys; Paydlux
