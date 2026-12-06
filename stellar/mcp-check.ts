@@ -13,7 +13,7 @@
 // Nothing here moves money: the buying tools are only listed, never called.
 //
 // Run:  npx tsx stellar/mcp-check.ts
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -55,7 +55,7 @@ if (!existsSync(VAULT_FILE)) {
 }
 const VAULT_JSON = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
 
-const client = connect(["--file", VAULT_FILE]);
+const client = connect(["--file", VAULT_FILE, "--allow-legacy-vault"]);
 await (client as any).ready;
 
 // 1. Handshake.
@@ -157,6 +157,21 @@ try {
   execFileSync(TSX, [SERVER, "--file", loose], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], input: "" });
 } catch (e: any) { refused = `${e.stderr ?? ""}${e.stdout ?? ""}`; }
 ok("world-readable key file refused", /chmod 600/.test(refused), refused.slice(0, 160) || "server started anyway");
+
+// 10. Round-2 re-audit (Dec 2026): a legacy vault file holding the HUMAN seeds
+// may no longer power a BUYING server on a warning. Refuse; offer agent-config.
+// (spawnSync, not execFileSync: the human-facing lines go to stderr, and stdout
+// is the JSON-RPC channel — a success-path capture must read both.)
+const spawnMcp = (extra: string[]) => {
+  const r = spawnSync(TSX, [SERVER, "--file", VAULT_FILE, ...extra], { cwd: ROOT, encoding: "utf8", input: "" });
+  return `${r.stdout ?? ""}${r.stderr ?? ""}`;
+};
+const buyRefused = spawnMcp([]);
+ok("legacy seed file refused in buy mode", /REFUSING to start in buy mode/.test(buyRefused) && /agent-config/.test(buyRefused), buyRefused.slice(0, 200) || "server started anyway");
+const roOut = spawnMcp(["--read-only"]);
+ok("legacy seed file still allowed read-only, loudly warned", !/REFUSING/.test(roOut) && /WARNING/.test(roOut) && /read-only mode/.test(roOut), roOut.slice(0, 200));
+const forced = spawnMcp(["--allow-legacy-vault"]);
+ok("--allow-legacy-vault overrides, with the warning still printed", !/REFUSING/.test(forced) && /WARNING/.test(forced) && /--allow-legacy-vault/.test(forced), forced.slice(0, 200));
 
 console.log(fails ? `\n${fails} check(s) failed` : "\nall MCP checks passed");
 process.exit(fails ? 1 : 0);

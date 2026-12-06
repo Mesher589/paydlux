@@ -31,20 +31,89 @@ export type ProbeResult =
   | { verdict: "UNREADABLE"; reason: string; security: ProbeSecurity; unparsedKeys?: string[] }
   | { verdict: "REFUSED"; reason: string; security: ProbeSecurity };
 
+/**
+ * Everything that must never be probed/fetched: loopback, RFC1918, link-local,
+ * CGNAT, ULA, multicast — AND every special-purpose range (benchmarking,
+ * documentation, discard-only, plus 6to4/Teredo/NAT64 which can ENCODE a
+ * private IPv4 inside an apparently public IPv6). An SSRF guard may over-block
+ * public oddities; it may never under-block a private shape. The round-2 AI
+ * re-audit (Dec 2026) reproduced `fe90::1`/`fea0::1`/`febf::1` slipping past a
+ * `startsWith("fe8")` test, so IPv6 is parsed into numeric groups, never
+ * prefix-matched as text.
+ */
+function v6Groups(ip: string): number[] | null {
+  const s = ip.toLowerCase();
+  if (s.split("::").length > 2) return null;
+  let head: string[], tail: string[] | null;
+  if (s.includes("::")) {
+    const [h, t] = s.split("::");
+    head = h ? h.split(":") : [];
+    tail = t ? t.split(":") : [];
+  } else {
+    head = s.split(":");
+    tail = null;
+  }
+  const v4ToGroups = (v4: string): [number, number] | null => {
+    if (net.isIP(v4) !== 4) return null;
+    const [a, b, c, d] = v4.split(".").map(Number);
+    return [(a << 8) | b, (c << 8) | d];
+  };
+  const toks = [...head];
+  if (toks.length && toks[toks.length - 1].includes(".")) {
+    const g = v4ToGroups(toks[toks.length - 1]!);
+    if (!g) return null;
+    toks.splice(toks.length - 1, 1, g[0].toString(16), g[1].toString(16));
+  }
+  const tailToks = tail ? [...tail] : [];
+  if (tailToks.length && tailToks[tailToks.length - 1]!.includes(".")) {
+    const g = v4ToGroups(tailToks[tailToks.length - 1]!);
+    if (!g) return null;
+    tailToks.splice(tailToks.length - 1, 1, g[0].toString(16), g[1].toString(16));
+  }
+  const groups: number[] = [];
+  const fill = tail === null ? 0 : 8 - (toks.length + tailToks.length);
+  if (tail !== null && fill < 0) return null;
+  for (const t of toks) groups.push(t === "" ? 0 : parseInt(t, 16));
+  for (let i = 0; i < fill; i++) groups.push(0);
+  for (const t of tailToks) groups.push(t === "" ? 0 : parseInt(t, 16));
+  if (groups.length !== 8 || groups.some((g) => !Number.isFinite(g) || g < 0 || g > 0xffff)) return null;
+  return groups;
+}
+
 export function isPrivateIp(ip: string): boolean {
   const v = net.isIP(ip);
   if (v === 4) {
     const [a, b] = ip.split(".").map(Number);
-    return a === 0 || a === 10 || a === 127 || a === 169 || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+    return a === 0 // 0.0.0.0/8 "this host"
+      || a === 10 // RFC1918
+      || a === 127 // loopback
+      || a === 169 && b === 254 // link-local (cloud metadata lives here)
+      || (a === 172 && b >= 16 && b <= 31) // RFC1918
+      || (a === 192 && b === 168) // RFC1918
+      || (a === 100 && b >= 64 && b <= 127) // CGNAT
+      || (a === 198 && (b === 18 || b === 19)) // 198.18.0.0/15 benchmarking (round-2 gap)
+      || a === 192 && b === 0 // 192.0.0.0/24 IETF + 192.0.2.0/24 TEST-NET-1
+      || (a === 198 && b === 51) // 198.51.100.0/24 TEST-NET-2
+      || (a === 203 && b === 0) // 203.0.113.0/24 TEST-NET-3
+      || a >= 224; // multicast (224-239) + reserved (240-255)
   }
-  if (v === 6) {
-    const s = ip.toLowerCase();
-    return s === "::1" || s === "::" || s.startsWith("fe8") || s.startsWith("fc") || s.startsWith("fd")
-      || s.startsWith("ff") || (s.startsWith("::ffff:") && isPrivateIp(s.slice(7)));
-  }
-  return true;
+  const g = v6Groups(ip);
+  if (!g) return true; // unparseable IPv6: fail closed, like an unresolvable name
+  const [g0, g1] = g as [number, number, number, number, number, number, number, number];
+  const allZero = g.every((x) => x === 0);
+  const loopback = g[7] === 1 && g.slice(0, 7).every((x) => x === 0);
+  return loopback || allZero
+    || (g0 & 0xfe00) === 0xfe00 // fe00::/9 is all unassigned or special: fe80::/10 link-local (fe80–febf, the round-2 gap), deprecated fec0 site-local, and dead space — nothing public may live here
+    || (g0 & 0xfe00) === 0xfc00 // fc00::/7 unique-local
+    || (g0 & 0xff00) === 0xff00 // ff00::/8 multicast
+    || g0 === 0x0100 // 100::/64 discard-only
+    || g0 === 0x2001 && g1 === 0x0000 // Teredo (embeds obfuscated v4, can reach private)
+    || g0 === 0x2001 && g1 === 0x0db8 // 2001:db8::/32 documentation
+    || g0 === 0x2002 // 6to4 embeds ANY v4: 2002:7f00:1 == 127.0.0.1
+    || g0 === 0x0064 && g1 === 0xff9b // NAT64 well-known: embeds any v4, incl. private
+    || (g0 === 0 && g1 === 0 && (g[2] === 0xffff || g[2] === 0)); // IPv4-mapped/compatible — the v4 check already saw the embedded form; the pure ::x.x.x.x / ::ffff:x.x.x.x cases arrive via v6Groups' v4 splice and land in the loopback/RFC1918 tests above ONLY if we re-check:
 }
+
 
 const CAP = 1_048_576, TIMEOUT = 8_000;
 const PAY_HEADERS = ["x-payment", "x-payment-required", "x-payment-requirements", "payment-required", "x-payment-tokens", "payment"];

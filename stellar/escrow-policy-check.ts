@@ -16,7 +16,7 @@
 // Run:  npx tsx stellar/escrow-policy-check.ts
 import { Keypair } from "@stellar/stellar-sdk";
 import { PaydluxAgent } from "./agent.ts";
-import { reviewSellerEscrowTerms } from "./escrow.ts";
+import { reviewSellerEscrowTerms, type BuyerEscrowPolicy } from "./escrow.ts";
 
 let fails = 0;
 const ok = (label: string, cond: boolean, detail = "") => {
@@ -60,22 +60,27 @@ const main = async () => {
     mode: "escrow", maxAmountRequired: "2.5", token: { code: "XLM" },
     vault: SELLER_VAULT, escrow: { vault: SELLER_VAULT, releaseSeconds: 3600 },
   };
-  const bad = (label: string, reqs: any, policy = {}, whyRe: RegExp) => {
-    const r = reviewSellerEscrowTerms(reqs, policy);
+  const bad = (label: string, reqs: any, policy: BuyerEscrowPolicy | undefined = { maxAmount: 100 }, whyRe: RegExp) => {
+    const r = reviewSellerEscrowTerms(reqs, policy ?? {});
     ok(label, !r.ok && whyRe.test((r as any).reason ?? ""), r.ok ? "ACCEPTED — would have signed!" : (r as any).reason);
   };
-  bad("releaseSeconds: 0 refused", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: 0 } }, {}, /floor|below/);
-  bad("releaseSeconds: -3600 refused", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: -3600 } }, {}, /floor|below/);
-  bad("releaseSeconds: \"soon\" refused", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: "soon" } }, {}, /not a number/);
-  bad("missing releaseSeconds refused (no silent default)", { mode: "escrow", maxAmountRequired: "1", vault: SELLER_VAULT, escrow: { vault: SELLER_VAULT } }, {}, /did not state/);
-  bad("releaseSeconds: 10 years refused (lock forever)", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: 10 * 365 * 86400 } }, {}, /cap/);
+  bad("releaseSeconds: 0 refused", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: 0 } }, undefined, /floor|below/);
+  bad("releaseSeconds: -3600 refused", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: -3600 } }, undefined, /floor|below/);
+  bad("releaseSeconds: \"soon\" refused", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: "soon" } }, undefined, /not a number/);
+  bad("missing releaseSeconds refused (no silent default)", { mode: "escrow", maxAmountRequired: "1", vault: SELLER_VAULT, escrow: { vault: SELLER_VAULT } }, undefined, /did not state/);
+  bad("releaseSeconds: 10 years refused (lock forever)", { ...base, escrow: { vault: SELLER_VAULT, releaseSeconds: 10 * 365 * 86400 } }, undefined, /cap/);
   bad("amount above buyer ceiling refused", base, { maxAmount: 1 }, /ceiling/);
-  bad("vault not on allowlist refused", base, { allowedVaults: [FOREIGN_VAULT] }, /allowlist/);
-  bad("garbage vault address refused", { ...base, escrow: { vault: "Gnotanaddress", releaseSeconds: 3600 } }, {}, /not a valid Stellar account/);
-  bad("attacker-issued asset named XLM refused (issuer required)", { ...base, token: { code: "XLM", issuer: USDC_ISSUER }, escrow: { vault: SELLER_VAULT, releaseSeconds: 3600 } }, {}, /issuer|allowlist/);
-  bad("asset outside allowlist refused", { ...base, token: { code: "EVIL", issuer: USDC_ISSUER } }, { allowedAssets: ["XLM"] }, /allowlist/);
-  bad("amount 0 refused", { ...base, maxAmountRequired: "0" }, {}, /positive amount/);
-  const good = reviewSellerEscrowTerms(base, {});
+  bad("vault not on allowlist refused", base, { maxAmount: 100, allowedVaults: [FOREIGN_VAULT] }, /allowlist/);
+  bad("garbage vault address refused", { ...base, escrow: { vault: "Gnotanaddress", releaseSeconds: 3600 } }, undefined, /not a valid Stellar account/);
+  bad("attacker-issued asset named XLM refused (issuer required)", { ...base, token: { code: "XLM", issuer: USDC_ISSUER }, escrow: { vault: SELLER_VAULT, releaseSeconds: 3600 } }, undefined, /issuer|allowlist/);
+  bad("asset outside allowlist refused", { ...base, token: { code: "EVIL", issuer: USDC_ISSUER } }, { maxAmount: 100, allowedAssets: ["XLM"] }, /allowlist/);
+  bad("amount 0 refused", { ...base, maxAmountRequired: "0" }, undefined, /positive amount/);
+  // Round-2 re-audit (Dec 2026): the empty policy used to mean "no ceiling".
+  // It must now refuse — a bare SDK call may not lock an unlimited amount.
+  bad("EMPTY policy refused — no ceiling means no deal (fail closed)", base, {}, /no escrow ceiling/);
+  bad("policy without maxAmount (other limits set) still refused", base, { allowedVaults: [SELLER_VAULT] }, /no escrow ceiling/);
+  ok("ceiling honoured at the exact limit (2.5 <= 2.5)", reviewSellerEscrowTerms(base, { maxAmount: 2.5 }).ok);
+  const good = reviewSellerEscrowTerms(base, { maxAmount: 100 });
   ok("a well-formed deal passes and computes the window itself", good.ok && good.releaseAt > Math.floor(Date.now() / 1000) + 3500, JSON.stringify(good));
 
   // ------------------------------------------------ the real agent path
@@ -94,7 +99,7 @@ const main = async () => {
     const s = scriptedSeller(poison, trace);
     const agent = new PaydluxAgent({
       agentKey: Keypair.random().secret(), network: "testnet", fetch: s.fetch, checkHint: false,
-      escrowPolicy: { allowedVaults: isAllowlistCase ? [FOREIGN_VAULT] : undefined },
+      escrowPolicy: { maxAmount: 100, allowedVaults: isAllowlistCase ? [FOREIGN_VAULT] : undefined },
     });
     const res = await agent.get("https://seller.example/api", { buyerKey });
     ok(label, !res.ok && re.test(res.reason ?? ""), res.reason ?? "ACCEPTED");
@@ -106,11 +111,23 @@ const main = async () => {
   // no account — which proves the guard let it through to the signing layer.)
   {
     const s = scriptedSeller({}, []);
-    const agent = new PaydluxAgent({ agentKey: Keypair.random().secret(), network: "testnet", fetch: s.fetch, checkHint: false });
+    const agent = new PaydluxAgent({
+      agentKey: Keypair.random().secret(), network: "testnet", fetch: s.fetch, checkHint: false,
+      escrowPolicy: { maxAmount: 100 },
+    });
     const res = await agent.get("https://seller.example/api", { buyerKey });
     ok("valid deal passes the guard and reaches the ledger layer",
       !res.ok && /could not lock the escrow/.test(res.reason ?? "") && !/buyer policy/.test(res.reason ?? ""),
       res.reason ?? "accepted fully?");
+  }
+
+  // The round-2 gap, closed: a bare SDK call — no escrowPolicy at all — must
+  // refuse BEFORE the ledger, not discover the missing ceiling in production.
+  {
+    const s = scriptedSeller({}, []);
+    const agent = new PaydluxAgent({ agentKey: Keypair.random().secret(), network: "testnet", fetch: s.fetch, checkHint: false });
+    const res = await agent.get("https://seller.example/api", { buyerKey });
+    ok("bare SDK (no escrowPolicy) refuses escrow — fail closed", !res.ok && /no escrow ceiling/.test(res.reason ?? ""), res.reason ?? "ACCEPTED");
   }
 
   // ------------------------------------------------ authorize hook (PDX-04)

@@ -54,6 +54,42 @@ const main = async () => {
     ok("refuses unique-local IPv6 literal", /private\/internal/.test(reason), reason);
   }
 
+  // Round-2 re-audit (Dec 2026): the old classifier matched only "fe8…", so
+  // fe90::1–febf::1 — still inside fe80::/10 link-local — walked straight
+  // through. Every quarter of that /10 must now be caught, by literal and via DNS.
+  for (const ip of ["fe80::1", "fe90::1", "fea0::1", "febf::1"]) {
+    attempts.length = 0;
+    let reason = "";
+    try { await guardedFetch(`http://[${ip}]/`, {}, { transport: fakeTransport }); } catch (e) { reason = (e as Error).message; }
+    ok(`refuses link-local IPv6 literal ${ip}`, /private\/internal/.test(reason) && attempts.length === 0, reason || "ALLOWED — connected!");
+    reason = "";
+    try { await guardedFetch("http://link-local.example/", {}, { resolve: async () => [ip], transport: fakeTransport }); } catch (e) { reason = (e as Error).message; }
+    ok(`refuses a hostname resolving to ${ip}`, /private\/internal/.test(reason) && attempts.length === 0, reason || "ALLOWED — connected!");
+  }
+  {
+    attempts.length = 0;
+    let reason = "";
+    try { await guardedFetch("http://198.18.0.1/", {}, { transport: fakeTransport }); } catch (e) { reason = (e as Error).message; }
+    ok("refuses 198.18.0.0/15 benchmarking range", /private\/internal/.test(reason) && attempts.length === 0, reason || "ALLOWED — connected!");
+  }
+
+  // Transport honesty (round-2): the scheme, not the port number, decides TLS.
+  // An https URL on a non-443 port must be handed to the transport flagged
+  // https — otherwise the guard would silently speak plaintext to a TLS seller.
+  {
+    let seen: any = null;
+    await guardedFetch("https://seller.example:8443/api", {}, {
+      resolve: async () => ["93.184.216.34"],
+      transport: async (o: any) => { seen = o; return { status: 200, headers: {}, text: "ok" }; },
+    });
+    ok("https on port 8443 is carried as HTTPS, not downgraded by port", seen?.https === true && seen?.port === 8443, JSON.stringify({ https: seen?.https, port: seen?.port }));
+    await guardedFetch("http://seller.example:8080/api", {}, {
+      resolve: async () => ["93.184.216.34"],
+      transport: async (o: any) => { seen = o; return { status: 200, headers: {}, text: "ok" }; },
+    });
+    ok("plain http on 8080 stays http (no accidental TLS)", seen?.https === false && seen?.port === 8080, JSON.stringify({ https: seen?.https, port: seen?.port }));
+  }
+
   // A hostname whose A records are mixed (one public, one private) is refused
   // outright — a public first answer is exactly how DNS round-robin attacks ride.
   {

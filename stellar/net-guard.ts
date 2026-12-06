@@ -22,7 +22,7 @@ export type NetGuard = {
   /** injectable DNS (tests; same shape as the probe) */
   resolve?: (host: string) => Promise<string[]>;
   /** injectable transport (tests never touch the real network) */
-  transport?: (o: { host: string; port: number; path: string; method: string; body?: string; headers: Record<string, string>; timeoutMs: number })
+  transport?: (o: { host: string; port: number; path: string; method: string; body?: string; headers: Record<string, string>; timeoutMs: number; https: boolean })
     => Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>;
   maxBytes?: number;
   timeoutMs?: number;
@@ -39,7 +39,11 @@ export type GuardedResponse = {
 const MAX_BYTES = 8_388_608, TIMEOUT = 15_000;
 
 const defaultTransport: NonNullable<NetGuard["transport"]> = (o) => new Promise((res, rej) => {
-  const mod = o.port === 443 ? https : http;
+  // The SCHEME picks the transport, never the port. A seller endpoint on
+  // https:8443 must be spoken to over TLS; deciding by `port === 443` would
+  // have sent it as plain HTTP in the open. (Found by the round-2 re-audit,
+  // Dec 2026 — it was port-based until then.)
+  const mod = o.https ? https : http;
   const hostHeader = o.port && o.port !== 80 && o.port !== 443 ? `${o.host}:${o.port}` : o.host;
   // The lookup override is the pin: the TLS identity, SNI and Host header all
   // keep the real hostname (so certificates verify normally), while the
@@ -103,7 +107,7 @@ export async function guardedFetch(
   const res = await (guard.transport ?? defaultTransport)({
     host, port, path: u.pathname + u.search, method: init.method ?? "GET",
     body: init.body, headers: { ...headers, "x-paydl-pin-ip": ip },
-    timeoutMs: guard.timeoutMs ?? TIMEOUT,
+    timeoutMs: guard.timeoutMs ?? TIMEOUT, https: u.protocol === "https:",
   });
   const text = res.text;
   return {

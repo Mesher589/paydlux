@@ -541,9 +541,10 @@ included, to derive their public keys — the seeds entered the process even
 though nothing signs with them there. New command `paydlux agent-config
 --file paydlux-vault.json` writes an agent-only config: agent seed plus
 *public* keys for the human signers, nothing else, mode 0600. The MCP loader
-prefers that shape (`pubkeys` present, no human seeds in the file at all) and
-warns on the legacy shape until it is switched. On a fresh setup the buyer
-machine can now be handed a file that has no human secret to leak.
+prefers that shape (`pubkeys` present, no human seeds in the file at all).
+On a fresh setup the buyer machine can now be handed a file that has no
+human secret to leak. (Round two tightened this from a warning to a refusal —
+see below.)
 
 ### The EVM escrow trusts the seller's word (`contracts/`, documented — High, not shipped)
 
@@ -560,6 +561,77 @@ mechanism — two claimants and a ledger predicate — and are unaffected.
 No CI existed, and the review (correctly) refused to assume the suite passed.
 `.github/workflows/ci.yml` now runs typecheck, `forge test`, and the offline
 security suites on every push and pull request.
+
+## Round two: the same auditor re-checked our fixes (Dec 2026)
+
+The founder uploaded the post-fix tree back into the same ChatGPT thread and
+asked "all should be fixed, what do you say now?" The verdict conceded the
+critical items (escrow timer, policy bypass, pagination fail-closed, phone key,
+CI) and found four things still open. Three were real defects in *our round-one
+fixes themselves* — which is exactly why a second pass on the fixes is worth
+doing. All four are now closed, with the auditor's own edge cases pinned as
+regression tests.
+
+### The SSRF guard we shipped had gaps of its own (High, fixed)
+
+The re-auditor ran our classification logic directly and reproduced three
+bypasses. We re-reproduced all three:
+
+1. `fe80::/10` link-local was matched as the *text prefix* `fe8` — so
+   `fe90::1`, `fea0::1`, `febf::1` walked straight through the guard. IPv6 is
+   now parsed into numeric groups and judged with masks; the whole unassigned
+   `fe00::/9` block (link-local, dead site-local, everything between) is
+   refused, and so are the v6 shapes that can *encode* a private IPv4 —
+   6to4 (`2002:7f00:1::` is 127.0.0.1 in a trenchcoat), NAT64 (`64:ff9b::…`),
+   Teredo, discard-only `100::/64`, documentation `2001:db8::/32`, and
+   IPv4-mapped forms in hex notation (`::ffff:7f00:1`). Unparseable IPv6 fails
+   closed like an unresolvable name.
+2. Missing IPv4 special-purpose ranges: `198.18.0.0/15` (benchmarking) and the
+   TEST-NET / IETF-reserved blocks are now refused too.
+3. The worst one was ours alone: the transport picked TLS by `port === 443`
+   instead of by URL scheme. A seller endpoint at `https://host:8443` — legal,
+   and what our own TLS tunnel docs suggest — would have been spoken to over
+   **plain HTTP**. The scheme now decides the transport; the port only decides
+   the `Host` header.
+
+Regression tests: the auditor's exact reproduction set (`fe90::1`, `fea0::1`,
+`febf::1`, benchmarking range, `https` on 8443) runs in `test:sec` and in CI,
+plus public-address samples (Cloudflare/Google v6) that must *not* be blocked.
+
+### The SDK was not the safe path; only the MCP was (High, fixed fail-closed)
+
+`reviewSellerEscrowTerms` enforced the release window but treated every money
+limit as optional — `escrowPolicy` could be left out entirely and a bare
+`new PaydluxAgent(...)` would lock *any* amount a seller asked for. The MCP
+wiring set the ceiling from the raw config file, where `maxPerPayment` is
+allowed to be absent, meaning the MCP's own ceiling could silently evaporate.
+Now: no `maxAmount`, no deal — the guard refuses with "refusing to lock money
+with no number in mind", and the MCP takes its ceiling from the merged policy
+(defaults included), not the raw file. A buyer who has not decided a ceiling
+has not finished deciding to buy.
+
+### Legacy seed files could still power a buying server (Medium, now refused)
+
+Round one "warned" that the MCP was reading a file containing the owner's and
+approver's signing seeds. Warnings get ignored; a second opinion said so,
+correctly. A buying MCP server now **refuses to start** from a full vault file
+and prints the one-line fix (`paydlux agent-config`). Read-only mode may still
+use it — it cannot spend — and `--allow-legacy-vault` overrides for anyone who
+has read the message. The refusal, the read-only allowance, and the override
+are all asserted in `mcp-check`.
+
+### The EVM prototype: agreed, still not shipped (documented, unchanged)
+
+The re-audit confirmed our documentation and restated the condition: buyer
+confirmation or an independent delivery oracle before any EVM deployment.
+Nothing changed here; the rails are unshipped and stay that way.
+
+### What we did not change
+
+The auditor's remaining recommendations were process, not code: keep EVM
+unshipped (agreed), get a clean CI run (done — the first run passed all eight
+jobs), and get independent human security testing before third-party funds
+(agreeing, and saying so publicly in our own disclosure above).
 
 ## Safe harbour
 

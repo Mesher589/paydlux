@@ -59,8 +59,11 @@ server. This is the whole configuration:
 Only the **agent key** is ever read by the MCP server, so the spending ceiling
 survives a compromised agent. Run `paydlux agent-config --file paydlux-vault.json`
 to derive an agent-only config — agent seed, public keys, no human signing seeds —
-and point the MCP server at that file: then the buyer machine holds no human
-secret to leak. See
+and point the MCP server at that file (`paydlux-agent.json`): then the buyer
+machine holds no human secret to leak. **A buying MCP server refuses to start
+from the full vault file** — it contains the human signing seeds, and a process
+that spends money should not sit on the keys of the humans who cap it. (Read-only
+mode may still use it; `--allow-legacy-vault` overrides, loudly.) See
 [MCP server](#mcp-server-your-agent-calls-paydlux-instead-of-a-wallet) for the
 eight tools and what each one is allowed to do.
 
@@ -140,8 +143,11 @@ so an agent in Claude, Cursor, LobeHub, Codex or any other MCP client gets Paydl
 tools directly — no wallet, no signing library, no payment code in the agent:
 
 ```bash
-npx -y @paydlux/agent mcp --file /absolute/path/to/paydlux-vault.json
+npx -y @paydlux/agent mcp --file /absolute/path/to/paydlux-agent.json
 ```
+
+(`paydlux-agent.json` comes from `paydlux agent-config` — see above. Pointing
+the buying server at the full `paydlux-vault.json` is refused on purpose.)
 
 Add it to the client the same way you add any stdio server:
 
@@ -150,7 +156,7 @@ Add it to the client the same way you add any stdio server:
   "mcpServers": {
     "paydlux": {
       "command": "npx",
-      "args": ["-y", "@paydlux/agent", "mcp", "--file", "/absolute/path/to/paydlux-vault.json"]
+      "args": ["-y", "@paydlux/agent", "mcp", "--file", "/absolute/path/to/paydlux-agent.json"]
     }
   }
 }

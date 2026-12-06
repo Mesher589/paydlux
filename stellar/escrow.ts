@@ -211,7 +211,13 @@ export function escrowBalanceId(resultXdr: string, index = 0): string {
  * on routes — and at most a week out. The buyer tightens, never trusts.
  */
 export type BuyerEscrowPolicy = {
-  /** hard ceiling in the seller's requested token; no ceiling unless set */
+  /**
+   * Hard ceiling in the seller's requested token — REQUIRED for escrow.
+   * Round-2 re-audit (Dec 2026): an empty policy silently meant "no ceiling",
+   * so a bare `new PaydluxAgent(...)` could lock any amount a seller asked
+   * for. Money limits are never a default; a buyer who has not decided a
+   * ceiling has not finished deciding to buy escrow.
+   */
   maxAmount?: number;
   /** seller vault addresses allowed to receive escrow; any address unless set */
   allowedVaults?: string[];
@@ -251,7 +257,9 @@ export function reviewSellerEscrowTerms(
   const amount = Number(reqs?.maxAmountRequired);
   if (!Number.isFinite(amount) || amount <= 0)
     return { ok: false, reason: `seller asks for "${reqs?.maxAmountRequired}" — an escrow must state a positive amount` };
-  if (policy.maxAmount != null && amount > policy.maxAmount)
+  if (policy.maxAmount == null)
+    return { ok: false, reason: "buyer policy sets no escrow ceiling (escrowPolicy.maxAmount) — refusing to lock money with no number in mind" };
+  if (amount > policy.maxAmount)
     return { ok: false, reason: `seller asks for ${amount}, above this buyer's escrow ceiling of ${policy.maxAmount}` };
 
   const vault = String(reqs?.escrow?.vault ?? reqs?.vault ?? "");

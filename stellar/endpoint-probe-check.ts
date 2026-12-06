@@ -98,6 +98,30 @@ const main = async () => {
   }
   ok(isPrivateIp("100.64.0.1") && isPrivateIp("172.16.0.1") && !isPrivateIp("172.32.0.1"), "CGNAT/172.16 boundaries");
 
+  console.log("IP classification: the round-2 re-audit's reproduction set");
+  {
+    // Every one of these slipped past the old `startsWith("fe8")` / short v4 list.
+    const blocked = [
+      "fe80::1", "fe90::1", "fea0::1", "febf::1", // fe80::/10 link-local, full span
+      "fec0::1", "::", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1", // mapped loopback, hex form
+      "100::1", // discard-only
+      "2001:db8::1", "2001:0db8:0000:0000:0000:0000:0000:0001", // documentation
+      "2002:7f00:1::", // 6to4 embedding 127.0.0.1 — a public-looking address that decodes to loopback
+      "64:ff9b::7f00:1", // NAT64 embedding 127.0.0.1
+      "fc00::1", "fd12:3456::1", "ff02::1", // ULA, multicast
+      "198.18.0.1", "198.19.255.255", // benchmarking (round-2 v4 gap)
+      "192.0.2.1", "198.51.100.1", "203.0.113.1", // TEST-NETs
+      "0.0.0.0", "169.254.169.254", "240.0.0.1",
+    ];
+    for (const ip of blocked) ok(isPrivateIp(ip), `blocked: ${ip}`);
+    const allowed = [
+      "2606:4700:4700::1111", "2001:4860:4860::8888", // Cloudflare / Google — real public v6
+      "2001:4860:4860:8888::1", "2a00:1450:4007:80c::200e",
+      "8.8.8.8", "104.16.0.1", "172.32.0.1", "198.20.0.1", "192.1.0.1",
+    ];
+    for (const ip of allowed) ok(!isPrivateIp(ip), `allowed: ${ip}`);
+  }
+
   console.log("LIVE: a stranger's x402 endpoint on the open internet parses too");
   {
     const r = await probeEndpoint("https://2s.io/api/weather/current");

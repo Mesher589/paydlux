@@ -70,8 +70,8 @@ function pub(seed: string): string { return Keypair.fromSecret(seed).publicKey()
  *   1. If the file carries `pubkeys` (written by `paydlux agent-config`), this
  *      loader reads ONLY the agent seed and those public keys — the human
  *      seeds are not in that file to be read. This is the supported shape.
- *   2. A legacy vault file with raw seeds still works (derive once), but the
- *      server prints a warning pointing at `paydlux agent-config`.
+ *   2. A legacy vault file with raw seeds is refused in buy mode (read-only
+ *      may use it; --allow-legacy-vault overrides, loudly). See start().
  */
 function load(path: string): Cfg {
   if (!existsSync(path)) {
@@ -388,7 +388,10 @@ export function buildServer(cfg: Cfg): McpServer {
         // PDX-01: escrow terms (amount, vault, asset, release window) get
         // the same treatment, from the buyer's own policy.
         escrowPolicy: {
-          maxAmount: cfg.policy.escrow?.maxAmount ?? cfg.policy.maxPerPayment,
+          // Merged policy, not the raw file: cfg.policy.maxPerPayment can be
+          // absent (the user's vault file doesn't have to spell out defaults),
+          // and an absent ceiling here would silently mean "no ceiling".
+          maxAmount: cfg.policy.escrow?.maxAmount ?? policy.policy.maxPerPayment,
           allowedVaults: cfg.policy.escrow?.allowedVaults ?? (cfg.policy.allowlist?.length ? cfg.policy.allowlist : undefined),
           allowedAssets: cfg.policy.escrow?.allowedAssets,
           minReleaseSeconds: cfg.policy.escrow?.minReleaseSeconds,
@@ -519,9 +522,19 @@ export async function start() {
   const file = resolve(process.cwd(), arg("file") ?? process.env.PAYDLUX_VAULT_FILE ?? "paydlux-vault.json");
   const cfg = load(file);
   if (!cfg.agentOnly) {
-    // PDX-03: this file carries the human seeds. They are not used for signing
-    // here, but a process should not read what it does not need.
-    console.error(`paydlux mcp: WARNING — ${file} contains the human signing seeds. Run \`paydlux agent-config --file ${file}\` and point --file at the result, so this process never reads a human seed. (Runs fine meanwhile; the seeds are not used here.)`);
+    // PDX-03, hardened after the round-2 re-audit (Dec 2026): a warning let
+    // every existing user keep running a process that can read the owner's
+    // and the approver's signing seeds. A process that buys should not sit on
+    // the keys of the humans who cap it. Read-only mode may still use a legacy
+    // file (it cannot spend); buying requires the agent-config shape, or an
+    // explicit --allow-legacy-vault from someone who has read this message.
+    if (!cfg.readOnly && !flag("allow-legacy-vault")) {
+      console.error(`paydlux mcp: REFUSING to start in buy mode from ${file} — that file contains the human signing seeds.`);
+      console.error(`  Fix: run \`paydlux agent-config --file ${file}\` and point --file at the file it writes (agent key + public keys only, no human seeds).`);
+      console.error(`  Or accept the weaker isolation knowingly: add --allow-legacy-vault. Or buy nothing: add --read-only.`);
+      process.exit(1);
+    }
+    console.error(`paydlux mcp: WARNING — ${file} contains the human signing seeds${cfg.readOnly ? " (read-only mode: no buying tools exposed, acceptable)" : " — started anyway via --allow-legacy-vault"}. Run \`paydlux agent-config --file ${file}\` and point --file at the result, so this process never reads a human seed.`);
   }
   const server = buildServer(cfg);
   await server.connect(new StdioServerTransport());
