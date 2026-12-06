@@ -39,17 +39,11 @@ jobs:
         env:
           PAYDLUX_CHECK_VAULT: ${{ runner.temp }}/paydlux-ci-vault.json
         run: |
-          node -e '
-            const { Keypair } = require("@stellar/stellar-sdk");
-            const fs = require("fs");
-            const f = process.env.PAYDLUX_CHECK_VAULT;
-            fs.writeFileSync(f, JSON.stringify({
-              network: "testnet",
-              vault: Keypair.random().publicKey(),
-              keys: { principal: Keypair.random().secret(), approver: Keypair.random().secret(), agent: Keypair.random().secret() },
-            }));
-            fs.chmodSync(f, 0o600);
-          '
+          # A funded, true 2-of-2 random-key testnet vault — the contract suite
+          # asserts what a REAL vault answers (thresholds from the chain, spend
+          # counted from the ledger), so the fixture must be a real account.
+          # Every key is generated fresh per run and deleted after.
+          npx tsx stellar/ci-fixture.ts
           npx tsx stellar/mcp-check.ts
           rm -f "$PAYDLUX_CHECK_VAULT"
       - name: approval summary vs signed bytes divergence (phone decoder)
