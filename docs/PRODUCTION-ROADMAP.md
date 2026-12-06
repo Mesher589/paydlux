@@ -1,0 +1,198 @@
+# Paydlux Production Roadmap — Option A
+
+This backlog turns `PRODUCTION-SPEC.md` into implementation work. Priority is based on financial risk, not development convenience.
+
+> **Implementation status (2026-12-06, this repo's main branch).**
+> This roadmap arrived from the audit conversation; the boxes are its own
+> acceptance criteria, left as the auditor wrote them. What is ALREADY done
+> and pinned in CI (so a fresh contributor does not redo it):
+> - **P0.2 — in-process part done:** the reservation book (`stellar/policy.ts`)
+>   reserves synchronously before signing, keeps parked approvals held until
+>   a definitive decision (`park`/`decide`, commit 4376204), and the 100-concurrent-buy
+>   ceiling test is in CI (`stellar/spend-account-check.ts`, block "(4)",
+>   since cee57d6). NOT done: durable/cross-process reservations, shared backend.
+> - **P0.3 — partial:** payments and escrow creates are counted from VERBATIM
+>   captured Horizon responses with a negative-fiction guard
+>   (`spend-account-check.ts` CAPTURE/FICTION, live probe `stellar/live-pdx18-probe.ts`,
+>   since 16d08d1). NOT done: remaining operation types, refund/claim policy,
+>   scheduled reconciliation.
+> - **P0.4 — mostly done:** the PolicyEngine CONSTRUCTOR refuses bad limits,
+>   contradictory escrow windows and unknown field names at boot (4376204);
+>   update() sanitizes live pushes; both paths pinned in spend-account-check.
+>   NOT done: property-based fuzzing of the validator.
+> - **P0.5 — partial:** every key loader (CLI `loadVault` and the MCP loader)
+>   refuses files readable by others. NOT done: on-chain signer/threshold
+>   VERIFICATION (we read config, do not verify it), escrow-funder key
+>   isolation, rotation runbooks.
+> - **P0.6 — partial:** the phone decodes the exact signed XDR bytes and a CI
+>   oracle fuzz proves screen == signed bytes (`phone-app/divergence-check.ts`,
+>   10/10 with seeded tamper cases). NOT done: binding approval to the exact
+>   transaction hash/payment ID pair.
+> - **P1.1 — mostly done:** net-guard blocks private/mapped/multicast shapes
+>   (incl. `fe00::/9`), pins the resolved IP (DNS-rebinding), never chases
+>   redirects, TLS follows the URL scheme, and streams under a BYTE-accurate
+>   cap that rejects rather than truncating (4376204; adversarial corpus in
+>   `stellar/net-guard-check.ts`, in CI since ae74f01). NOT done: granular
+>   connect/header timeouts, response schema validation, custom-fetch bypass review.
+> - **P1.4 — partial:** CI runs typecheck + all adversarial suites + secret
+>   scan. NOT done: testing the published npm artifact, lockfile audit +
+>   Dependabot, signed releases.
+
+**Release target:** Customer-operated, single-instance, non-custodial Stellar deployment. Multi-instance operation is not claimed until the shared-store work is complete and tested.
+
+## P0 — Release blockers
+
+### P0.1 Durable payment state and idempotency
+
+- [ ] Introduce a `PaymentStore` abstraction.
+- [ ] Persist payment IDs, handles, exact status URLs, transaction hashes, state transitions and idempotency keys.
+- [ ] Persist reservations and approval decisions.
+- [ ] Recover pending and `UNKNOWN` payments on startup.
+- [ ] Refuse duplicate idempotency keys with conflicting request payloads.
+- [ ] Reconcile before retrying an ambiguous transaction submission.
+- [ ] Add crash/restart tests at every transition.
+
+**Acceptance:** Restarting any customer-operated process does not lose a pending approval or create a duplicate payment.
+
+### P0.2 Atomic spending reservations
+
+- [ ] Define budget identity as `(funding account, asset identity, policy period)`.
+- [ ] Reserve before submission/approval using an atomic compare-and-reserve operation.
+- [ ] Keep reservations for approval-pending and ambiguous payments.
+- [ ] Release only on definitive failure, denial or cancellation.
+- [ ] Move confirmed settled amounts from reservations into ledger snapshots without double counting.
+- [ ] Add cross-process locking for the supported single-host deployment.
+- [ ] Do not advertise multi-instance safety until a shared transactional backend exists.
+
+**Acceptance:** Concurrent and delayed approvals cannot exceed the configured budget, including escrow locks.
+
+### P0.3 Complete Stellar accounting
+
+- [ ] Inventory every supported operation that can reduce funds or create a lock.
+- [ ] Use captured Horizon responses for every operation schema.
+- [ ] Include the actual funding account(s), including escrow funder.
+- [ ] Handle pagination, ledger boundaries, rate limits and incomplete history explicitly.
+- [ ] Treat incomplete or unavailable history as a refusal to buy, not zero spend.
+- [ ] Define fees, refunds, external transfers and escrow claim/refund accounting.
+- [ ] Reconcile internal records against confirmed ledger operations.
+
+**Acceptance:** A fixture suite from real Horizon responses and read-only mainnet reconciliation agree on the same spend total.
+
+### P0.4 Strict policy validation
+
+- [ ] Validate configuration in constructor/load path, not only update path.
+- [ ] Reject NaN, infinity, strings, negative amounts, invalid assets and contradictory bounds.
+- [ ] Reject unknown policy fields or version them explicitly.
+- [ ] Ensure categories only tighten base policy.
+- [ ] Validate policy again at the boundary before every purchase.
+- [ ] Add property-based tests proving malformed input never loosens policy.
+
+**Acceptance:** Any invalid or ambiguous policy prevents buying mode from starting or executing.
+
+### P0.5 On-chain vault verification and key isolation
+
+- [ ] Verify network, master weight, thresholds and exact signer identities/weights.
+- [ ] Detect unexpected signers and refuse buying mode.
+- [ ] Enforce restrictive vault/config file permissions in every CLI and MCP path.
+- [ ] Harden atomic writes and symlink handling.
+- [ ] Keep principal/approver secrets out of agent/MCP runtime.
+- [ ] Isolate any escrow-funder key in a dedicated limited-balance account and signer path.
+- [ ] Add rotation, revocation and recovery runbooks.
+
+**Acceptance:** Agent/MCP compromise cannot expose principal/approver secrets or authorize a transfer outside the on-ledger mandate.
+
+### P0.6 Independent transaction verification
+
+- [ ] Define the exact allowed Stellar operation set for each payment type.
+- [ ] Verify transaction source, network, sequence, time bounds, memo, asset/issuer, amount, destination, claimants and predicates.
+- [ ] Ensure the approver device decodes the exact bytes that are signed.
+- [ ] Reject extra or unknown operations.
+- [ ] Bind approval to the exact transaction hash and payment ID.
+
+**Acceptance:** Changing any security-relevant transaction field after display invalidates approval/signing.
+
+## P1 — Required before broad production use
+
+### P1.1 Network and remote data hardening
+
+- [ ] Enforce HTTPS for production remote requests.
+- [ ] Revalidate redirect targets or disable redirects.
+- [ ] Enforce byte-based streaming response caps.
+- [ ] Apply explicit DNS, connect, TLS, header and body timeouts.
+- [ ] Validate content types and response schemas.
+- [ ] Ensure custom fetch injection cannot silently bypass production protections.
+- [ ] Run a maintained SSRF adversarial test corpus.
+
+### P1.2 Approval portal and mobile hardening
+
+- [ ] Add portal session/device revocation.
+- [ ] Rotate portal capabilities and avoid long-lived shared links.
+- [ ] Review CSP, cookie flags, origin checks, CSRF and XSS protections.
+- [ ] Make native secure storage the preferred approver path.
+- [ ] Test lost device, compromised device, app reinstall and key recovery.
+- [ ] Audit all fields shown to the human against the exact XDR.
+
+### P1.3 Operational resilience
+
+- [ ] Add structured redacted audit logs and correlation IDs.
+- [ ] Add reconciliation worker and discrepancy alerts.
+- [ ] Add alerts for stale approvals, failed ledger scans and unexpected signer changes.
+- [ ] Add an independent emergency stop for new purchases.
+- [ ] Test backups, restore, upgrades, rollback and key rotation.
+- [ ] Document supported single-instance deployment and its filesystem assumptions.
+
+### P1.4 CI and release integrity
+
+- [ ] Run typecheck, build, all deterministic unit/integration suites and package tests in CI.
+- [ ] Add dependency and secret scanning.
+- [ ] Add fuzz/property-based tests for policy, XDR, URLs and external schemas.
+- [ ] Add multi-process concurrency and fault-injection suites.
+- [ ] Install and test the exact packed npm artifact in a clean environment.
+- [ ] Align Node engine requirement, CI runtime and documentation.
+- [ ] Generate release notes and preserve a rollback artifact.
+
+### P1.5 Independent security review
+
+- [ ] Commission an external review of the Stellar vault, policy, reservations, escrow, portal and mobile signing paths.
+- [ ] Include a threat-led penetration test of MCP and public endpoints.
+- [ ] Resolve all Critical and High findings.
+- [ ] Document risk acceptance for any remaining Medium findings.
+- [ ] Re-test fixes independently.
+
+## P2 — Product and ecosystem readiness
+
+- [ ] Publish a clear key responsibility and non-custodial architecture guide.
+- [ ] Publish limitations of escrow and delivery attestations.
+- [ ] Add customer-facing transaction export and audit evidence.
+- [ ] Add merchant identity and allowlist management UX.
+- [ ] Establish vulnerability disclosure and security contact process.
+- [ ] Complete jurisdiction-specific legal/compliance review before commercial rollout.
+- [ ] Establish support, dispute and incident communication processes.
+
+## Deferred — Option B and additional rails
+
+These items are deliberately not part of the Option A release:
+
+- [ ] Paydlux-hosted signing/custody architecture.
+- [ ] Hosted customer account or pooled-funds model.
+- [ ] Centralised multi-tenant payment database and tenant isolation.
+- [ ] Dedicated custody threat model, key management and operational controls.
+- [ ] Legal and regulatory analysis for hosted payment/custody services.
+- [ ] XRPL production adapter and independent review.
+- [ ] EVM production adapter, redesigned delivery proof and independent contract audit.
+
+No deferred rail may be enabled in production merely because its prototype compiles or its local tests pass.
+
+## Release gates
+
+A release candidate is eligible for limited customer production only when:
+
+1. All P0 tasks are complete and independently tested.
+2. All PDLX-INV invariants in `PRODUCTION-SPEC.md` have evidence.
+3. P1.1–P1.5 are complete or explicitly risk-accepted by the owner; external review has no unresolved Critical/High findings.
+4. A customer-operated deployment has completed a restore and key-recovery drill.
+5. A mainnet read-only reconciliation and controlled low-value canary have completed with documented limits and rollback.
+6. Legal review and customer disclosures match the actual deployment and key-control model.
+7. EVM and XRPL production routes remain disabled.
+
+A successful demo, a green CI run or a successful mainnet transaction is not by itself a release gate.

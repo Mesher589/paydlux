@@ -3,7 +3,11 @@
 What has to be true before real third-party money flows through Paydlux.
 Written after four rounds of AI security audit (Dec 2026) and the fifth-round
 production-readiness review that produced this list. Plain language, no code —
-code-level detail lives in SECURITY.md.
+code-level detail lives in SECURITY.md. The formal trio:
+[`PRODUCTION-SPEC.md`](PRODUCTION-SPEC.md) (architecture + invariants),
+[`THREAT-MODEL.md`](THREAT-MODEL.md) (attacker cases T-01…T-10),
+[`PRODUCTION-ROADMAP.md`](PRODUCTION-ROADMAP.md) (P0/P1/P2 backlog with
+current implementation status).
 
 ## The decision (made 2026-12-06)
 
