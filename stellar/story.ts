@@ -129,7 +129,7 @@ const main = async () => {
   await gw.listen(GATEWAY_PORT, (u) => `{"ok":true,"data":"market snapshot","served_by":"${u}"}`);
   await gw.desk.listen(DESK_PORT);
 
-  const buyer = new PaydluxAgent({ agentKey: run.agentSeed });
+  const buyer = new PaydluxAgent({ agentKey: run.agentSeed, allowPrivateEndpoints: true }); // local demo gateway on 127.0.0.1
   const ask = await buyer.get(`http://127.0.0.1:${GATEWAY_PORT}/market/data`);
   log("agent parked", ask.handle, "— waiting for a human");
   log("seller balance before:", await vault.balance(payee));

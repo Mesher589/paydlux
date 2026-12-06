@@ -13,6 +13,9 @@ if (!seed) { console.error("usage: npx tsx stellar/buyer-flow.ts <agentSeed> [ga
 
 const agent = new (PaydluxAgent as any)({
   agentKey: seed, network: "testnet", approvalTimeoutMs: 180000, pollMs: 2000,
+  // this tool exists to drive a local gateway; a remote gatewayUrl still gets
+  // the full SSRF guard.
+  allowPrivateEndpoints: /127\.0\.0\.1|localhost/.test(base),
 });
 const url = `${base}/api/data`;
 

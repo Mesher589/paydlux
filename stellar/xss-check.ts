@@ -57,7 +57,7 @@ const main = async () => {
   await gw.listen(4321, (u) => `{"ok":true,"data":"${u}"}`);
   await gw.desk.listen(4322);
 
-  const buyer = new PaydluxAgent({ agentKey: agent.secret() });
+  const buyer = new PaydluxAgent({ agentKey: agent.secret(), allowPrivateEndpoints: true }); // local gateway under test on 127.0.0.1
 
   step("1. agent requests a path carrying script");
   for (const [, path] of PAYLOADS) {

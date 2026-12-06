@@ -183,32 +183,82 @@
     return privateKey;
   }
 
+  // ------------------------------------------------ ed25519 public-key derivation
+  //
+  // PDX-05 (Dec 2026 audit): importSecretSeedPair used to import the seed a
+  // SECOND time as an extractable key purely to read back its public half —
+  // and the exported JWK carried the private scalar `d` in memory. That whole
+  // path is gone. The public half is recomputed here from the seed with pure
+  // arithmetic (SHA-512, clamp, scalar×base point over the twisted Edwards
+  // group). The only thing this can ever produce is the public point, which is
+  // public anyway; no key object in this file is ever extractable again.
+  const ED_P = (1n << 255n) - 19n;
+  const pmod = (a) => ((a % ED_P) + ED_P) % ED_P;
+  function powmod(b, e) { let r = 1n; b = pmod(b); while (e > 0n) { if (e & 1n) r = r * b % ED_P; b = b * b % ED_P; e >>= 1n; } return r; }
+  const ED_D = pmod(-121665n * powmod(121666n, ED_P - 2n));
+
+  // Extended twisted-Edwards coordinates: x = X/Z, y = Y/Z, t = T/Z.
+  function edAdd(A1, A2) {
+    const [x1, y1, z1, t1] = A1, [x2, y2, z2, t2] = A2;
+    const A = pmod((y1 - x1) * (y2 - x2)), B = pmod((y1 + x1) * (y2 + x2));
+    const C = pmod(2n * ED_D * t1 * t2), D = pmod(2n * z1 * z2);
+    const E = B - A, F = D - C, G = D + C, H = B + A;
+    return [pmod(E * F), pmod(G * H), pmod(F * G), pmod(E * H)];
+  }
+  const ED_BASE = (() => {
+    const y = pmod(4n * powmod(5n, ED_P - 2n));                  // y = 4/5
+    const y2 = pmod(y * y);                                       // x² = (y²−1)/(d·y²+1)
+    const x2 = pmod((y2 - 1n) * powmod(ED_D * y2 % ED_P + 1n, ED_P - 2n));
+    let x = powmod(x2, (ED_P + 3n) >> 3n);                        // p ≡ 5 mod 8 sqrt
+    if (pmod(x * x - x2) !== 0n) x = pmod(x * powmod(2n, (ED_P - 1n) >> 2n));
+    if (pmod(x * x - x2) !== 0n) throw new Error("ed25519: base point recovery failed");
+    if (x & 1n) x = ED_P - x;                                     // base point x is even
+    return [x, y, 1n, pmod(x * y)];
+  })();
+  function edMul(scalar) {
+    let acc = [0n, 1n, 1n, 0n], add = ED_BASE;                   // identity, base
+    while (scalar > 0n) {
+      if (scalar & 1n) acc = edAdd(acc, add);
+      add = edAdd(add, add);
+      scalar >>= 1n;
+    }
+    return acc;
+  }
+
+  /**
+   * The 32-byte ed25519 public key for a 32-byte seed, per RFC 8032.
+   * Deterministic, pure, and it cannot leak: a public key is a public key.
+   */
+  async function publicKeyFromSeed(seedBytes) {
+    if (seedBytes.length !== 32) throw new Error("seed must be 32 bytes");
+    const h = new Uint8Array(await crypto.subtle.digest("SHA-512", seedBytes));
+    h[0] &= 248; h[31] &= 127; h[31] |= 64;                      // the clamp
+    let s = 0n;
+    for (let i = 31; i >= 0; i--) s = (s << 8n) | BigInt(h[i]);  // little-endian scalar
+    const [x, y, z] = edMul(s);
+    const zi = powmod(z, ED_P - 2n);
+    const ax = pmod(x * zi), ay = pmod(y * zi);
+    const out = new Uint8Array(32);
+    let v = ay;
+    for (let i = 0; i < 32; i++) { out[i] = Number(v & 0xffn); v >>= 8n; }
+    out[31] |= Number(ax & 1n) << 7;                              // sign bit = parity of x
+    return out;
+  }
+
   /**
    * Import a seed AND read back its public half, in one step.
    *
-   * A non-extractable key cannot be asked for its own public bytes, and the
-   * approver app needs those bytes to add its signature to a transaction. So the
-   * seed is imported a second time as an extractable key purely to export the
-   * 32-byte public half; that temporary key is discarded immediately and never
-   * stored. What the app keeps is the non-extractable key plus a public value
-   * that is public anyway.
-   *
-   * The export goes through JWK rather than "raw": WebCrypto defines raw only for
-   * OKP *public* keys, so exporting raw from a private key is refused (verified
-   * on Node 26). The JWK form of an Ed25519 private key carries the public half
-   * in `x`, base64url.
+   * The signing key is imported NON-extractable exactly once; the public half
+   * comes from publicKeyFromSeed above, so the seed is hashed (SHA-512) rather
+   * than exported. Nothing extractable exists at any point in this function —
+   * that was the fix (PDX-05). What the app keeps: one non-extractable key and
+   * a public value that is public anyway.
    */
   async function importSecretSeedPair(seedStr) {
     const key = await importSecretSeed(seedStr);
-    const tmp = await crypto.subtle.importKey(
-      "pkcs8", pkcs8FromSeed(seedStr), { name: "Ed25519" }, true, ["sign"]);
-    let pub;
-    try {
-      const jwk = await crypto.subtle.exportKey("jwk", tmp);
-      pub = base64UrlToBytes(jwk.x);
-    } catch {
-      pub = new Uint8Array(await crypto.subtle.exportKey("raw", tmp));
-    }
+    const seedBytes = decodeSecretSeed(seedStr);
+    const pub = await publicKeyFromSeed(seedBytes);
+    seedBytes.fill(0);
     if (pub.length !== 32) throw new Error("unexpected public key length " + pub.length);
     return { key, pub, address: encodeAccountEd25519(pub) };
   }
@@ -488,7 +538,7 @@
     parseEnvelope, transactionHash, addSignature, formatAmount,
     hex, hexToBytes, signaturePreimage,
     encodeAccountEd25519, decodeAccountEd25519,
-    decodeSecretSeed, encodeSecretSeed, importSecretSeed, importSecretSeedPair,
+    decodeSecretSeed, encodeSecretSeed, importSecretSeed, importSecretSeedPair, publicKeyFromSeed,
     NETWORK_ID, crc16Xmodem,
     ENVELOPE_TYPE_TX, OP_PAYMENT, OP_CLAIM_CLAIMABLE_BALANCE, STROOPS,
   };

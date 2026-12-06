@@ -198,6 +198,87 @@ export function escrowBalanceId(resultXdr: string, index = 0): string {
 }
 
 /**
+ * The buyer's own rules for accepting an escrow deal. Everything in a seller's
+ * 402 header is an untrusted request: the amount, the vault address, the asset,
+ * and above all the release timer — which is the buyer's refund window. A
+ * seller that says `releaseSeconds: 0` is asking the buyer to lock money the
+ * seller can claim the instant it lands. (PDX-01, Dec 2026 repo audit: the old
+ * code took these numbers on faith: `Number(reqs.escrow?.releaseSeconds ?? 3600)`
+ * happily accepted 0, negatives, and anything else.)
+ *
+ * Defaults are the safe ones: a seller must STATE a window (no silent default),
+ * it must be at least 60s — the same floor the seller's own gateway CLI enforces
+ * on routes — and at most a week out. The buyer tightens, never trusts.
+ */
+export type BuyerEscrowPolicy = {
+  /** hard ceiling in the seller's requested token; no ceiling unless set */
+  maxAmount?: number;
+  /** seller vault addresses allowed to receive escrow; any address unless set */
+  allowedVaults?: string[];
+  /** asset strings allowed, e.g. "XLM", "USDC:Gissuer…"; any unless set */
+  allowedAssets?: string[];
+  minReleaseSeconds?: number;
+  maxReleaseSeconds?: number;
+};
+
+export type EscrowTermsReview =
+  | { ok: true; amount: string; vault: string; assetString: string; releaseSeconds: number; releaseAt: number }
+  | { ok: false; reason: string };
+
+/**
+ * Judge a seller's escrow terms BEFORE signing anything. Pure: every rule is a
+ * refusal with a sentence, testable without a network.
+ */
+export function reviewSellerEscrowTerms(
+  reqs: any,
+  policy: BuyerEscrowPolicy = {},
+  now: number = Math.floor(Date.now() / 1000),
+): EscrowTermsReview {
+  const min = policy.minReleaseSeconds ?? 60;
+  const max = policy.maxReleaseSeconds ?? 7 * 24 * 3600;
+
+  const rawRelease = reqs?.escrow?.releaseSeconds;
+  if (rawRelease == null)
+    return { ok: false, reason: "seller did not state escrow.releaseSeconds — the refund window is not something we default for a stranger" };
+  const releaseSeconds = Number(rawRelease);
+  if (!Number.isFinite(releaseSeconds))
+    return { ok: false, reason: `escrow.releaseSeconds "${rawRelease}" is not a number` };
+  if (releaseSeconds < min)
+    return { ok: false, reason: `seller's release window is ${releaseSeconds}s — below the buyer's floor of ${min}s; that money would be claimable by the seller almost immediately` };
+  if (releaseSeconds > max)
+    return { ok: false, reason: `seller's release window is ${releaseSeconds}s — beyond the buyer's cap of ${max}s; that money would sit locked past any useful refund deadline` };
+
+  const amount = Number(reqs?.maxAmountRequired);
+  if (!Number.isFinite(amount) || amount <= 0)
+    return { ok: false, reason: `seller asks for "${reqs?.maxAmountRequired}" — an escrow must state a positive amount` };
+  if (policy.maxAmount != null && amount > policy.maxAmount)
+    return { ok: false, reason: `seller asks for ${amount}, above this buyer's escrow ceiling of ${policy.maxAmount}` };
+
+  const vault = String(reqs?.escrow?.vault ?? reqs?.vault ?? "");
+  if (!/^G[A-Z2-7]{55}$/.test(vault))
+    return { ok: false, reason: `seller's escrow vault "${vault.slice(0, 20)}" is not a valid Stellar account id` };
+  if (policy.allowedVaults?.length && !policy.allowedVaults.includes(vault))
+    return { ok: false, reason: `seller vault ${vault.slice(0, 12)}… is not on this buyer's allowlist` };
+
+  const code = String(reqs?.token?.code ?? "XLM");
+  const issuer = reqs?.token?.issuer ? String(reqs.token.issuer) : "";
+  if (code === "XLM" && issuer)
+    // A token NAMED "XLM" but ISSUED by someone is not the ledger's own XLM —
+    // it is a stranger's asset wearing the native asset's name. Native XLM has
+    // no issuer, full stop. (Same doctrine as createApprovalChallenge's
+    // native flag and the phone decoder.)
+    return { ok: false, reason: "asset is named XLM but has an issuer — that is not the ledger's XLM, it is an issued token wearing its name" };
+  const isNative = code === "XLM" && !issuer;
+  if (!isNative && !/^G[A-Z2-7]{55}$/.test(issuer))
+    return { ok: false, reason: `asset ${code} names no valid issuer — never trust an asset on its display name` };
+  const assetString = isNative ? "native" : `${code}:${issuer}`;
+  if (policy.allowedAssets?.length && !policy.allowedAssets.some((a) => a === assetString || a === code || a === `${code}:${issuer}`))
+    return { ok: false, reason: `asset ${assetString} is not on this buyer's allowlist` };
+
+  return { ok: true, amount: amount.toString(), vault, assetString, releaseSeconds, releaseAt: now + Math.floor(releaseSeconds) };
+}
+
+/**
  * Lock an escrow. Needs the BUYER's key: the money leaves the buyer's account,
  * so only the buyer can put it in escrow. The seller never gets a signature on
  * this transaction — that is the point.

@@ -26,6 +26,8 @@
  * security property — adding a category can never widen what the agent may
  * spend, only narrow it.
  */
+import type { BuyerEscrowPolicy } from "./escrow.ts";
+
 export type CategoryRule = {
   /** ceiling on any single payment in this category */
   maxPerPayment?: number;
@@ -54,6 +56,13 @@ export type Policy = {
   categories?: Record<string, CategoryRule>;
   /** which category a seller's account falls into */
   payeeCategory?: Record<string, string>;
+  /**
+   * The buyer's own escrow rules — enforced inside paydlux_buy and the SDK
+   * agent before any signature, not by a tool the agent may skip (PDX-01/04,
+   * Dec 2026 audit). Defaults live in reviewSellerEscrowTerms: the seller must
+   * state a window, and it must be inside [60s, 7 days] unless tightened here.
+   */
+  escrow?: BuyerEscrowPolicy;
 };
 
 export const DEFAULT_POLICY: Policy = {

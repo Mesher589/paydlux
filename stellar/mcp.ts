@@ -26,6 +26,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { StellarVault, assetMatches, type Network } from "./vault.ts";
 import { PaydluxAgent, type PayResponse } from "./agent.ts";
+import { guardedFetch } from "./net-guard.ts";
 import { PolicyEngine, type Policy } from "./policy.ts";
 import { readEscrow, escrowOutcome, pendingEscrows } from "./escrow.ts";
 
@@ -46,6 +47,8 @@ type Cfg = {
   approverPub?: string;
   agentPub: string;
   readOnly: boolean;
+  /** true when the file held no human seeds at all (written by agent-config) */
+  agentOnly?: boolean;
 };
 
 function arg(name: string): string | undefined {
@@ -59,11 +62,16 @@ function pub(seed: string): string { return Keypair.fromSecret(seed).publicKey()
 /**
  * Load the vault file and keep only what the buyer role needs.
  *
- * The file also holds the principal and approver seeds — the human's half of
- * the vault. They are read once, converted to public keys for the ledger's
- * signer check, and then the parsed object goes out of scope. A process that
- * never holds the human keys cannot be talked into using them, which is the
- * whole point of splitting them in the first place.
+ * The file may also hold the principal and approver seeds — the human's half
+ * of the vault. PDX-03 (Dec 2026 audit): reading those seeds into this process
+ * at all is weaker isolation than the README claims, even if they are only
+ * converted to public keys. The fix has two parts:
+ *
+ *   1. If the file carries `pubkeys` (written by `paydlux agent-config`), this
+ *      loader reads ONLY the agent seed and those public keys — the human
+ *      seeds are not in that file to be read. This is the supported shape.
+ *   2. A legacy vault file with raw seeds still works (derive once), but the
+ *      server prints a warning pointing at `paydlux agent-config`.
  */
 function load(path: string): Cfg {
   if (!existsSync(path)) {
@@ -76,9 +84,11 @@ function load(path: string): Cfg {
   }
   const raw = JSON.parse(readFileSync(path, "utf8"));
   const keys = raw.keys ?? {};
-  if (!keys.agent) throw new Error(`${path} has no keys.agent — this server buys on the agent key's behalf`);
-  if (!keys.principal) throw new Error(`${path} has no keys.principal — it is not a Paydlux vault file`);
+  const pubs = raw.pubkeys ?? {};
+  if (!keys.agent && !pubs.agent) throw new Error(`${path} has no keys.agent — this server buys on the agent key's behalf`);
+  if (!pubs.principal && !keys.principal) throw new Error(`${path} has no keys.principal (or pubkeys.principal) — it is not a Paydlux vault file`);
   if (!raw.vault) throw new Error(`${path} has no vault address`);
+  const agentOnly = !keys.principal; // the agent-config shape: no human seeds in this file at all
 
   return {
     path,
@@ -88,10 +98,11 @@ function load(path: string): Cfg {
     payee: raw.payee?.address,
     policy: raw.policy ?? {},
     agentSeed: String(keys.agent),
-    principalPub: pub(String(keys.principal)),
-    approverPub: keys.approver ? pub(String(keys.approver)) : undefined,
-    agentPub: pub(String(keys.agent)),
+    principalPub: String(pubs.principal ?? pub(String(keys.principal))),
+    approverPub: pubs.approver ? String(pubs.approver) : keys.approver ? pub(String(keys.approver)) : undefined,
+    agentPub: String(pubs.agent ?? pub(String(keys.agent))),
     readOnly: flag("read-only"),
+    agentOnly,
   };
 }
 
@@ -118,19 +129,26 @@ async function vault(cfg: Cfg): Promise<StellarVault> {
  * budget, so the honest number comes from Horizon. assetMatches is the same
  * single comparison the rest of the codebase uses, so a native-XLM vault is not
  * blind to its own money here.
+ *
+ * FAILS CLOSED (PDX-06): the old version stopped at 10 pages of 200 and called
+ * whatever it had seen "today's total" — an account with more traffic that day
+ * looked under-budget. Now: if the scan cannot reach the start of the day, it
+ * throws, and every tool that reports a budget refuses to answer rather than
+ * undercount. A wrong number that reads safe is worse than no number.
  */
-async function spentTodayAll(v: StellarVault): Promise<{ total: number; byPayee: Record<string, number> }> {
+export async function spentTodayAll(v: StellarVault): Promise<{ total: number; byPayee: Record<string, number> }> {
   const start = new Date(); start.setUTCHours(0, 0, 0, 0);
   const byPayee: Record<string, number> = {};
   let total = 0;
   let cursor: string | undefined;
   const base = v.network === "public" ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org";
-  for (let page = 0; page < 10; page++) {
+  const MAX_PAGES = 30; // 6,000 records — 3x the old ceiling, and now an honest one
+  for (let page = 0; page < MAX_PAGES; page++) {
     const url = `${base}/accounts/${v.address}/payments?order=desc&limit=200${cursor ? `&cursor=${cursor}` : ""}`;
     const res = await fetch(url);
     if (!res.ok) throw new Error(`ledger payments query failed: ${res.status}`);
     const recs: any[] = (await res.json())?._embedded?.records ?? [];
-    if (!recs.length) break;
+    if (!recs.length) return { total, byPayee };
     for (const e of recs) {
       if (new Date(e.created_at).getTime() < start.getTime()) return { total, byPayee };
       if (e.type !== "payment" && e.type !== "claimable_balance_claim") continue;
@@ -141,7 +159,10 @@ async function spentTodayAll(v: StellarVault): Promise<{ total: number; byPayee:
     }
     cursor = recs[recs.length - 1].paging_token;
   }
-  return { total, byPayee };
+  throw new Error(
+    `ledger history exceeded ${MAX_PAGES * 200} records today without reaching the start of the day — ` +
+    `today's spending cannot be verified, so the budget check refuses to answer (fail closed). ` +
+    "If this vault genuinely moves that many payments, say so and raise the limit deliberately.");
 }
 
 async function recentPayments(v: StellarVault, limit: number) {
@@ -344,18 +365,45 @@ export function buildServer(cfg: Cfg): McpServer {
   if (!cfg.readOnly) {
     server.registerTool("paydlux_buy", {
       title: "Buy from a 402-gated seller",
-      description: "GET (or POST to) a URL that prices itself with HTTP 402. If the seller runs in approval mode the request is parked for a human: the result carries `handle`, `status_url` and the human's `desk` link — report those to the human and poll paydlux_payment_status. Do NOT retry the buy: a second request creates a second approval. A seller demanding a pre-authorised mandate is refused here, because creating that mandate needs the human's keys, which this server does not hold.",
+      description: "GET (or POST to) a URL that prices itself with HTTP 402. This tool can move money: it parks an approval request for the human, and with a buyer key configured it can lock funds in escrow — it is deliberately annotated destructive. The vault's spending policy is enforced INSIDE this call against the seller's stated price, so calling paydlux_check_payment first is courtesy, not the guardrail. If the seller runs in approval mode the request is parked for a human: the result carries `handle`, `status_url` and the human's `desk` link — report those to the human and poll paydlux_payment_status. Do NOT retry the buy: a second request creates a second approval. A seller demanding a pre-authorised mandate is refused here, because creating that mandate needs the human's keys, which this server does not hold.",
       inputSchema: {
         url: z.string().url().describe("The paid resource, e.g. https://seller.example.com/api/data"),
         body: z.string().optional().describe("Request body; sends POST instead of GET"),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      // A payment is a financial action: it is not reversible and, on escrow
+      // routes with a buyer key configured, it locks real money. It was
+      // annotated destructiveHint: false until the Dec 2026 audit called that
+      // out (PDX-09) — clients route on these hints.
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, async ({ url, body }) => {
       const agent = new PaydluxAgent({
         agentKey: cfg.agentSeed,
         network: cfg.network,
         // The agent must not sit inside one MCP call waiting for a person.
         approvalTimeoutMs: 5_000, pollMs: 2_000,
+        // PDX-04: the mandate was the ledger's; the check tool's verdict was
+        // advisory. Now the execution path runs it itself, against the price
+        // in the seller's 402 — an agent that skips paydlux_check_payment
+        // gets the same ceiling, not a wider one.
+        // PDX-01: escrow terms (amount, vault, asset, release window) get
+        // the same treatment, from the buyer's own policy.
+        escrowPolicy: {
+          maxAmount: cfg.policy.escrow?.maxAmount ?? cfg.policy.maxPerPayment,
+          allowedVaults: cfg.policy.escrow?.allowedVaults ?? (cfg.policy.allowlist?.length ? cfg.policy.allowlist : undefined),
+          allowedAssets: cfg.policy.escrow?.allowedAssets,
+          minReleaseSeconds: cfg.policy.escrow?.minReleaseSeconds,
+          maxReleaseSeconds: cfg.policy.escrow?.maxReleaseSeconds,
+        },
+        authorize: async (t) => {
+          if (t.amount == null || Number.isNaN(t.amount)) return null; // nothing to price-check
+          const to = t.vault ?? cfg.payee;
+          if (!to) return "the seller named no paying account and no default payee is configured";
+          const v = await vault(cfg);
+          const spent = await spentTodayAll(v); // throws (refusal) when history is unverifiable
+          policy.seedFromLedger(spent.total);
+          const verdict = policy.check({ amount: t.amount, payee: to });
+          return verdict.ok ? null : `${(verdict as any).rule}: ${(verdict as any).detail}`;
+        },
       });
       // Escrow routes are funded by the buyer's own account, never by the agent
       // key on a vault. The key is supplied out of band by whoever runs this
@@ -392,12 +440,15 @@ export function buildServer(cfg: Cfg): McpServer {
         wait_seconds: z.number().int().min(0).max(120).optional().describe("Keep polling up to this long inside the call. Default 0 = one check"),
       },
     }, async ({ status_url, handle, wait_seconds }) => {
+      // The status_url came from a seller's response — treat it as untrusted.
+      // Guarded fetch: no private targets, no redirect chasing. (PDX-02.)
+      const f = (u: string) => guardedFetch(u, {}, {});
       const agent = new PaydluxAgent({
         agentKey: cfg.agentSeed, network: cfg.network,
         approvalTimeoutMs: (wait_seconds ?? 0) * 1000 + 2_000, pollMs: 2_000,
       });
       const rec = wait_seconds ? await agent.waitForApproval({ statusUrl: status_url } as any, handle)
-        : await fetch(status_url).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        : await f(status_url).then((r) => (r.ok ? r.json() : Promise.resolve(null))).catch(() => null);
       if (!rec) return text({ ok: true, status: "pending", handle, note: "no decision yet — check again in a few seconds" });
       return text({ ok: true, decision: rec });
     });
@@ -467,10 +518,15 @@ export function buildServer(cfg: Cfg): McpServer {
 export async function start() {
   const file = resolve(process.cwd(), arg("file") ?? process.env.PAYDLUX_VAULT_FILE ?? "paydlux-vault.json");
   const cfg = load(file);
+  if (!cfg.agentOnly) {
+    // PDX-03: this file carries the human seeds. They are not used for signing
+    // here, but a process should not read what it does not need.
+    console.error(`paydlux mcp: WARNING — ${file} contains the human signing seeds. Run \`paydlux agent-config --file ${file}\` and point --file at the result, so this process never reads a human seed. (Runs fine meanwhile; the seeds are not used here.)`);
+  }
   const server = buildServer(cfg);
   await server.connect(new StdioServerTransport());
   // stdout is the JSON-RPC channel. Any human-facing line goes to stderr.
-  console.error(`paydlux mcp: ${cfg.network} vault ${cfg.vault}, token ${cfg.token.code}, tools ${cfg.readOnly ? "read-only" : "read + buy"}. ${HOME}`);
+  console.error(`paydlux mcp: ${cfg.network} vault ${cfg.vault}, token ${cfg.token.code}, tools ${cfg.readOnly ? "read-only" : "read + buy"}, key isolation ${cfg.agentOnly ? "agent-only config (no human seeds in this process)" : "legacy vault file (see agent-config warning)"}. ${HOME}`);
 }
 
 // Run only when this file is the entry point, so importing it in a check is

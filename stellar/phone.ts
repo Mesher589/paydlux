@@ -123,18 +123,63 @@ export function signChallenge(challenge: ApprovalChallenge, approverSeed: string
 /**
  * Read a challenge without any secrets, to show a human. Deliberately separate
  * from signing so a UI can render it on an untrusted machine.
+ *
+ * What the human sees is derived from the XDR — the bytes the signature will
+ * cover — never from the supplied summary. PDX-08 (Dec 2026 audit): this used
+ * to print challenge.summary, so a buggy or hostile integration could show one
+ * payment and get signed another: the hash check in signChallenge proves the
+ * bytes are intact, not that the DISPLAY matched them. The summary is now only
+ * a cross-check: if it disagrees with the decoded transaction, that is printed
+ * as a loud warning rather than silently shown, because a divergence here is
+ * precisely the "what you see is what you sign" violation this whole file
+ * exists to prevent.
  */
 export function describeChallenge(challenge: ApprovalChallenge) {
-  const s = challenge.summary;
-  return [
-    `pay      ${s.amount} ${s.token}`,
-    `to       ${s.payee}`,
-    `from     ${s.from}`,
-    `issuer   ${s.tokenIssuer}`,
-    s.memo ? `note     ${readableMemo(s.memo)}` : null,
+  const pass = passphrase(challenge.network);
+  const tx = TransactionBuilder.fromXDR(challenge.xdr, pass) as unknown as Transaction;
+  const hash = Buffer.from(tx.hash()).toString("hex");
+  if (hash !== challenge.hash) {
+    throw new Error("challenge was altered in transit — hash does not match, refusing to display");
+  }
+  if (tx.operations.length !== 1) {
+    // One payment per approval, everywhere the phone signs. A second operation
+    // would be invisible in a one-line render and live inside the signed hash.
+    throw new Error(`refusing to display: transaction carries ${tx.operations.length} operations, expected exactly one`);
+  }
+  const op = tx.operations[0] as any;
+  const asset = op.asset;
+  const isNative = asset?.getAssetType?.() === "native";
+  const derived = {
+    amount: String(op.amount),
+    token: isNative ? "XLM" : asset.getCode(),
+    tokenIssuer: isNative ? "native" : asset.getIssuer(),
+    payee: String(op.destination),
+  };
+  const s = challenge.summary as any;
+  const drift: string[] = [];
+  if (s) {
+    if (String(s.payee) !== derived.payee) drift.push(`payee: summary says ${s.payee}, the transaction pays ${derived.payee}`);
+    if (String(s.amount) !== derived.amount) drift.push(`amount: summary says ${s.amount}, the transaction moves ${derived.amount}`);
+    if (String(s.token) !== derived.token) drift.push(`token: summary says ${s.token}, the transaction moves ${derived.token}`);
+    if (!isNative && s.tokenIssuer && String(s.tokenIssuer) !== derived.tokenIssuer)
+      drift.push(`issuer: summary says ${s.tokenIssuer}, the transaction names ${derived.tokenIssuer}`);
+  }
+  const lines = [
+    `pay      ${derived.amount} ${derived.token}`,
+    `to       ${derived.payee}`,
+    `from     ${tx.source}`,
+    `issuer   ${derived.tokenIssuer}`,
+    readableMemo((tx as any).memo?.value) ? `note     ${readableMemo((tx as any).memo?.value)}` : null,
     `network  ${challenge.network}`,
     `signs    ${challenge.hash.slice(0, 16)}…`,
-  ].filter(Boolean).join("\n");
+  ].filter(Boolean) as string[];
+  if (drift.length) {
+    lines.unshift("WARNING — the supplied summary disagrees with the signed bytes:");
+    for (const d of drift) lines.push(`  ! ${d}`);
+    lines.push("Do not sign what you cannot read. What follows is what the transaction ACTUALLY says:");
+    lines.push("");
+  }
+  return lines.join("\n");
 }
 
 /**

@@ -45,6 +45,28 @@ const main = async () => {
   try { await crypto.subtle.exportKey("pkcs8", key); } catch (e: any) { nonExtractable = e.message; }
   ok(/extract/i.test(nonExtractable), `the app cannot read the seed back out: ${nonExtractable.slice(0, 44)}`);
 
+  // PDX-05 (Dec 2026 audit): importSecretSeedPair used to import the seed a
+  // second time EXTRACTABLE to read back its public half — the exported JWK
+  // carried the private scalar. Now the public half is derived by pure math,
+  // so the oracle is the SDK itself: same seeds in, same 32 public bytes out.
+  const pair = await X.importSecretSeedPair(seed);
+  ok(Buffer.from(pair.pub).equals(Buffer.from(kp.rawPublicKey())),
+    "public half derived in pure JS matches the SDK's raw public key");
+  ok(pair.address === kp.publicKey(), "derived public half encodes to the same G-address");
+  ok(pair.key.extractable === false, "and the only key object it hands back is non-extractable");
+  {
+    // RFC-vector cross-check with a second, independent seed
+    const seed2 = Keypair.random();
+    const pub2 = await X.publicKeyFromSeed(X.decodeSecretSeed(seed2.secret()));
+    ok(Buffer.from(pub2).equals(Buffer.from(seed2.rawPublicKey())),
+      "publicKeyFromSeed agrees with the SDK on a second random seed");
+    // the all-zero seed has a well-known public key; pin it so a future edit
+    // to the curve math cannot silently pass by agreeing with itself
+    const zero = await X.publicKeyFromSeed(new Uint8Array(32));
+    ok(Buffer.from(zero).toString("hex") === "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
+      "all-zero seed hits the known ed25519 public key (curve math is pinned)");
+  }
+
   let threw = "";
   try { X.decodeSecretSeed(seed.slice(0, 55) + "A"); } catch (e: any) { threw = e.message; }
   ok(/checksum|mistyped/.test(threw), `a corrupted seed is refused: ${threw.slice(0, 46)}`);

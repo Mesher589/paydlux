@@ -16,7 +16,7 @@
 import { createInterface } from "node:readline/promises";
 import { createServer } from "node:http";
 import { execSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, chmodSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, chmodSync, statSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { Account, Keypair, Asset, Memo, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
@@ -495,7 +495,7 @@ ${flag("donate") ? `  donations  https://${DONATE_HOST}   (they pay YOU from THE
 ` : ""}
   paste into your bot:
       import { PaydluxAgent } from "@paydlux/agent";
-      const agent = new PaydluxAgent({ agentKey: "${keys.agent}", network: "${network}" });
+      const agent = new PaydluxAgent({ agentKey: "${keys.agent}", network: "${network}", allowPrivateEndpoints: true }); // local seller on 127.0.0.1; drop the flag for a remote one
       const res = await agent.get("http://127.0.0.1:${gwPort}${uri}");
 
   ${split
@@ -1410,6 +1410,10 @@ const HELP = `paydlux — get paid by AI agents, with a human in the loop.
       any other MCP client buys through the mandate instead of holding a wallet.
       This process loads only the agent key — one of two vault signers — so it
       cannot release money alone. --read-only drops the tools that touch money.
+  paydlux agent-config --file ./paydlux-vault.json [--out ./paydlux-agent.json]
+      write an AGENT-ONLY config: agent seed + public keys, no human signing
+      seeds. Point the MCP server at that file and keep the vault file on the
+      human's machine — then the buyer process never even reads a human seed.
 
 one file holds it all: ./paydlux-vault.json (0600, never commit it)
 `;
@@ -1719,7 +1723,48 @@ export async function main() {
   if (cmd === "usdc") return usdc();
   if (cmd === "escrow") return escrow();
   if (cmd === "mcp") return startMcp();
+  if (cmd === "agent-config") return agentConfig();
   bad(`unknown command "${cmd}".\n\n${HELP}`);
+}
+
+/**
+ * `paydlux agent-config` — cut the vault file down to what the buyer machine
+ * may hold: the agent seed, plus PUBLIC keys for the human signers so the MCP
+ * server can verify the ledger's signer set without ever parsing a human seed.
+ * The vault file itself (and the human seeds inside it) stays on the human's
+ * machine. (PDX-03, Dec 2026 repo audit: "only the agent key is read" was true
+ * of intent, not of the loader — it parsed every seed to derive its public key.)
+ */
+function agentConfig() {
+  const src = arg("file") ?? "./paydlux-vault.json";
+  const out = arg("out") ?? src.replace(/\.json$/, "").replace(/vault$/, "") + "agent.json";
+  if (!existsSync(src)) bad(`no vault file at ${src}`);
+  const mode = statSync(src).mode & 0o777;
+  if (mode & 0o077) bad(`${src} is readable by others (${mode.toString(8)}). Run: chmod 600 ${src}`);
+  const raw = JSON.parse(readFileSync(src, "utf8"));
+  if (!raw.keys?.agent) bad(`${src} has no keys.agent`);
+  if (!raw.keys?.principal) bad(`${src} has no keys.principal — is it already an agent config?`);
+  const pub = (seed: string) => Keypair.fromSecret(seed).publicKey();
+  const cfg = {
+    _about: "Paydlux AGENT config. Contains the agent seed (one of two vault signers — it cannot move money alone) and public keys only. Safe to put on the machine the agent runs on. Made by: paydlux agent-config",
+    network: raw.network,
+    vault: raw.vault,
+    token: raw.token,
+    payee: raw.payee,
+    policy: raw.policy,
+    pubkeys: {
+      agent: pub(raw.keys.agent),
+      principal: pub(raw.keys.principal),
+      ...(raw.keys.approver ? { approver: pub(raw.keys.approver) } : {}),
+    },
+    keys: { agent: raw.keys.agent },
+  };
+  writeFileSync(out, JSON.stringify(cfg, null, 2));
+  chmodSync(out, 0o600);
+  console.log(`agent config written to ${out} (0600).`);
+  console.log(`  it holds: the agent seed, and public keys for the human signers. Nothing else.`);
+  console.log(`  run the MCP server with: paydlux mcp --file ${out}`);
+  console.log(`  keep ${src} (with the human seeds) on your own machine only.`);
 }
 
 // Run only when this file is the entry point, so importing it in a test is safe.

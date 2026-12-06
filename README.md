@@ -57,7 +57,10 @@ server. This is the whole configuration:
 ```
 
 Only the **agent key** is ever read by the MCP server, so the spending ceiling
-survives a compromised agent. See
+survives a compromised agent. Run `paydlux agent-config --file paydlux-vault.json`
+to derive an agent-only config — agent seed, public keys, no human signing seeds —
+and point the MCP server at that file: then the buyer machine holds no human
+secret to leak. See
 [MCP server](#mcp-server-your-agent-calls-paydlux-instead-of-a-wallet) for the
 eight tools and what each one is allowed to do.
 

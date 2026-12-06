@@ -5,7 +5,7 @@
 //
 // Runs against live Stellar testnet. Nothing here touches real money.
 import {
-  Keypair, Horizon, TransactionBuilder, xdr, Networks,
+  Keypair, Horizon, TransactionBuilder, Operation, Asset, xdr, Networks,
 } from "@stellar/stellar-sdk";
 import { StellarVault, passphrase, StellarTxError } from "./vault.ts";
 import {
@@ -59,6 +59,40 @@ const main = async () => {
   ok(challenge.xdr.length > 50, `challenge built (${challenge.xdr.length} chars of XDR)`);
   ok(challenge.hash.length === 64, `hash is 32 bytes hex: ${challenge.hash.slice(0, 16)}\u2026`);
   console.log("\n" + describeChallenge(challenge) + "\n");
+
+  // 1b. PDX-08 (Dec 2026 audit): what a human is SHOWN must come from the
+  // signed bytes, never from a separately supplied summary. Tamper with the
+  // summary and the render must show the TRANSACTION's truth plus a warning.
+  {
+    const lying = JSON.parse(JSON.stringify(challenge));
+    lying.summary.amount = "0.01";
+    lying.summary.payee = Keypair.random().publicKey();
+    const shown = describeChallenge(lying as any);
+    ok(shown.includes("WARNING") && shown.includes("amount: summary says 0.01, the transaction moves 4.50"),
+      "a lying summary is called out, not displayed");
+    ok(shown.includes("pay      4.50 AGPAY"), "the render shows the transaction's real amount");
+
+    const tamperedXdr = JSON.parse(JSON.stringify(challenge));
+    tamperedXdr.xdr = tamperedXdr.xdr.slice(0, -8) + "AAAAAAAA";
+    let refusedDisplay = "";
+    try { describeChallenge(tamperedXdr as any); } catch (e) { refusedDisplay = (e as Error).message; }
+    ok(/altered in transit/.test(refusedDisplay), `a display request refuses altered bytes: ${refusedDisplay.slice(0, 50)}`);
+
+    // two operations in one envelope: the second is invisible to a one-line
+    // render but fully inside the signed hash — refuse to render at all.
+    const two = new TransactionBuilder(await horizon.loadAccount(vault.address),
+      { fee: "200", networkPassphrase: passphrase("testnet") })
+      .addOperation(Operation.payment({ destination: seller.publicKey(), asset: new Asset("AGPAY", issuer.publicKey()), amount: "1" }))
+      .addOperation(Operation.payment({ destination: seller.publicKey(), asset: new Asset("AGPAY", issuer.publicKey()), amount: "999" }))
+      .setTimeout(300).build();
+    two.sign(principal);
+    let refusedTwo = "";
+    try {
+      describeChallenge({ id: "two", network: "testnet", xdr: two.toXDR(), summary: {} as any,
+        hash: Buffer.from(two.hash()).toString("hex") });
+    } catch (e) { refusedTwo = (e as Error).message; }
+    ok(/2 operations, expected exactly one/.test(refusedTwo), `multi-operation approval is refused: ${refusedTwo.slice(0, 60)}`);
+  }
 
   // ---------------------------------------------------------------- 2
   step("2. the laptop tries to submit WITHOUT the phone \u2014 must fail");

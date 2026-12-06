@@ -1,0 +1,42 @@
+name: ci
+# What CI ran: nothing, until December 2026 — the ChatGPT repo audit counted
+# that as a finding (correctly: a suite nobody runs is documentation, not a
+# gate). This workflow covers typecheck, the Solidity suite, and the offline
+# security suites. Suites that need a funded testnet vault or hit live
+# Horizon stay manual (`npm run test:phone`, `:escrow`, `:mcp`) — testnet
+# faucets do not belong in CI.
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: forge test (EVM prototype — kept honest while unshipped)
+        run: cd contracts && forge test
+      - name: SSRF guard (PDX-02)
+        run: npx tsx stellar/net-guard-check.ts
+      - name: buyer-side escrow review (PDX-01)
+        run: npx tsx stellar/escrow-policy-check.ts
+      - name: endpoint probe (check.paydlux core)
+        run: npx tsx stellar/endpoint-probe-check.ts
+      - name: policy engine
+        run: npx tsx stellar/policy-check.ts
+      - name: approval summary vs signed bytes divergence (phone decoder)
+        run: npx tsx phone-app/divergence-check.ts
+      - name: secret scan of the tree (nothing live may ever be committed)
+        run: |
+          if grep -rEl 'S[A-Z2-7]{55}' --include='*.ts' --include='*.js' --include='*.json' --include='*.swift' \
+              --exclude-dir=node_modules --exclude-dir=.git . \
+              | grep -v -e '-check\.ts$' -e 'Check' -e 'fixture'; then
+            echo "a Stellar secret seed pattern appeared in a non-test file"; exit 1
+          fi

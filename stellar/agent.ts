@@ -7,7 +7,8 @@
 // human already signed. It cannot move money on its own — the ledger refuses.
 import { Horizon, Keypair, Transaction } from "@stellar/stellar-sdk";
 import { passphrase, parseToken, type Mandate } from "./vault.ts";
-import { createEscrow } from "./escrow.ts";
+import { createEscrow, reviewSellerEscrowTerms, type BuyerEscrowPolicy } from "./escrow.ts";
+import { guardedFetch } from "./net-guard.ts";
 
 const PAY_HEADER = "x-payment";
 
@@ -22,6 +23,29 @@ export type AgentConfig = {
   approvalTimeoutMs?: number;
   pollMs?: number;
   fetch?: typeof fetch;
+  /**
+   * Let loopback/private targets through the SSRF guard. Off by default: a
+   * seller URL must never be able to point this process at localhost, a
+   * private network, or a cloud metadata address. Set true only for local
+   * dev against a gateway on 127.0.0.1.
+   */
+  allowPrivateEndpoints?: boolean;
+  /** injectable DNS resolver (tests) */
+  resolveDns?: (host: string) => Promise<string[]>;
+  /**
+   * The buyer's own escrow rules, enforced BEFORE any signature. A seller's
+   * 402 header is a request, not a deal: amounts, vault addresses, assets and
+   * the release timer are all judged against this policy first.
+   */
+  escrowPolicy?: BuyerEscrowPolicy;
+  /**
+   * Called with the seller's parsed terms after every 402, before this agent
+   * signs, parks or locks anything. Return a string to refuse (it becomes the
+   * reason), null/undefined to allow. This is where a policy belongs: prompt
+   * instructions are advisory, the execution path is not. (PDX-04.)
+   */
+  authorize?: (terms: { url: string; mode?: string; amount?: number; vault?: string; orderId?: string })
+    => string | null | undefined | Promise<string | null | undefined>;
   /** print a one-line nudge the first time this process meets a 402 seller
    *  we cannot vouch for, pointing at `paydlux check`. Default on. */
   checkHint?: boolean;
@@ -73,12 +97,23 @@ export class PaydluxAgent {
 
   get publicKey() { return this.key.publicKey(); }
 
+  /** the fetch this process uses: an injected one wins, else the SSRF guard. */
+  private http(): (url: string, init?: { method?: string; body?: string; headers?: Record<string, string> }) => Promise<{
+    ok: boolean; status: number; headers: { get(n: string): string | null }; text(): Promise<string>; json(): Promise<unknown>;
+  }> {
+    if (this.cfg.fetch) return this.cfg.fetch as never;
+    return (url, init) => guardedFetch(url, init, {
+      allowPrivate: this.cfg.allowPrivateEndpoints,
+      resolve: this.cfg.resolveDns,
+    });
+  }
+
   /**
    * GET a paid resource. Handles the 402 handshake: read what the seller
    * wants, satisfy it, retry once with the proof attached.
    */
   async get<T = string>(url: string, opts: { mandate?: Mandate; body?: string; buyerKey?: string } = {}): Promise<PayResponse<T>> {
-    const f = this.cfg.fetch ?? fetch;
+    const f = this.http();
 
     const first = await f(url, { method: opts.body ? "POST" : "GET", body: opts.body });
     if (first.status !== 402) {
@@ -86,6 +121,18 @@ export class PaydluxAgent {
     }
     const reqs = parseRequirements(first.headers.get(PAY_HEADER));
     if (!reqs) return { ok: false, status: 402, reason: "seller sent 402 without payment terms", requirements: null };
+    // Every path below either signs, parks at a desk, or locks money. Judge
+    // the seller's terms against the buyer's policy HERE — not via a tool the
+    // agent might forget to call. (PDX-04: the check was advisory before.)
+    if (this.cfg.authorize) {
+      const refuse = await this.cfg.authorize({
+        url, mode: reqs.mode,
+        amount: reqs.maxAmountRequired != null ? Number(reqs.maxAmountRequired) : undefined,
+        vault: reqs.escrow?.vault ?? reqs.vault,
+        orderId: reqs.order,
+      });
+      if (refuse) return { ok: false, status: 402, reason: `refused by buyer policy: ${refuse}`, requirements: reqs };
+    }
     // The moment of doubt about a stranger's endpoint is HERE, not on a docs
     // page. Nudge once per host per process; the ask is free, so the hint
     // never pushes anyone into spending by surprise.
@@ -136,17 +183,25 @@ export class PaydluxAgent {
       }
       const orderId = j0.order ?? reqs.order;
       if (!orderId) return { ok: false, status: 402, requirements: reqs, reason: "seller did not name an order id" };
+      // Judge the deal with the BUYER's rules before any signature. The old
+      // code computed now + seller's releaseSeconds and signed — a seller who
+      // said `releaseSeconds: 0` got money claimable on arrival.
+      // (PDX-01, the audit's only fund-loss scenario.)
+      const review = reviewSellerEscrowTerms(reqs, this.cfg.escrowPolicy);
+      if (!review.ok) {
+        return { ok: false, status: 402, requirements: reqs, order: orderId,
+          reason: `escrow refused by buyer policy: ${review.reason}` };
+      }
       const buyerKp = Keypair.fromSecret(opts.buyerKey);
-      const releaseSeconds = Number(reqs.escrow?.releaseSeconds ?? 3600);
       let locked;
       try {
         locked = await createEscrow(this.cfg.network!, {
           orderId,
           asset: parseToken(String(reqs.token?.code ?? "XLM"), reqs.token?.issuer),
-          amount: String(reqs.maxAmountRequired),
+          amount: review.amount,
           buyer: buyerKp.publicKey(),
-          vault: reqs.escrow?.vault ?? reqs.vault,
-          releaseAt: Math.floor(Date.now() / 1000) + releaseSeconds,
+          vault: review.vault,
+          releaseAt: review.releaseAt,
         }, buyerKp);
       } catch (e) {
         return { ok: false, status: 402, requirements: reqs, order: orderId,
@@ -215,7 +270,7 @@ export class PaydluxAgent {
    * buyer already knows (id, price, status) plus the tx hash once it settles.
    */
   async waitForApproval(res: PayResponse | string, handle?: string) {
-    const f = this.cfg.fetch ?? fetch;
+    const f = this.http();
     const url = typeof res === "string"
       ? `${res.replace(/\/+$/, "")}/pay/status?handle=${encodeURIComponent(handle ?? "")}`
       : (res.statusUrl ?? `${res.desk?.replace(/\/+$/, "")}/list`);

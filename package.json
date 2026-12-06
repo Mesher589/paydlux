@@ -79,8 +79,10 @@
     "address:check": "tsx stellar/check-address.ts",
     "test:address": "tsx stellar/address-check.ts",
     "site:deploy": "tsx stellar/make-site-qr.ts paydlux-mainnet.json site/qr.svg && wrangler deploy",
-    "test:escrow": "tsx stellar/escrow-check.ts && tsx stellar/escrow-gateway-check.ts && tsx stellar/escrow-phone-check.ts",
-    "test:divergence": "tsx phone-app/divergence-check.ts"
+    "test:escrow": "tsx stellar/escrow-check.ts && tsx stellar/escrow-gateway-check.ts && tsx stellar/escrow-phone-check.ts && tsx stellar/escrow-policy-check.ts",
+    "test:divergence": "tsx phone-app/divergence-check.ts",
+    "test:netguard": "tsx stellar/net-guard-check.ts",
+    "test:sec": "tsx stellar/net-guard-check.ts && tsx stellar/escrow-policy-check.ts && tsx stellar/endpoint-probe-check.ts && tsx phone-app/divergence-check.ts"
   },
   "keywords": [
     "x402",

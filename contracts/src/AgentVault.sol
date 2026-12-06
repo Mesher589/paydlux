@@ -756,6 +756,14 @@ contract AgentVault {
 
     /// @notice Payee claims escrow by presenting a delivery receipt it signed.
     function release(bytes32 paymentId, bytes32 contentHash, uint64 deliveredAt, bytes calldata sig) external notPaused {
+        // TRUST-MODEL WARNING (Dec 2026 repo audit, PDX-07, unfixed BY DESIGN
+        // because this prototype is NOT SHIPPED): the receipt is verified
+        // against e.payee — the same address that receives the money. A
+        // dishonest payee can therefore self-attest delivery. That is fine as
+        // an on-rails settlement demo; it is NOT a buyer-protective escrow.
+        // Shipping this means switching the release condition to buyer
+        // confirmation or an independently verifiable delivery oracle, with a
+        // defined timeout and dispute path. Do not deploy as-is.
         Escrow storage e = escrows[paymentId];
         if (!e.live) revert EscrowNotLive();
         if (e.contentHash != bytes32(0) && e.contentHash != contentHash) revert ContentMismatch();

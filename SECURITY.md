@@ -419,6 +419,148 @@ here: no EVM deployment of this contract holds funds, and the production rails a
 ledger transaction. The EVM path is a prototype; this fix makes the prototype as honest as
 the ledger it stands in for.
 
+## A whole-repo review the owner ran with ChatGPT (Dec 2026) — nine findings, nine responses
+
+Not an inbound report — the founder pasted the repo into ChatGPT and asked for a
+full audit, then handed us the transcript. It read the public source only: it
+could not clone, could not run `forge`, could not install dependencies, and it
+said so. Every finding below was re-verified against our code before anything
+changed; the severity judgments are ours. Credit where the pattern was the
+reporter's: all of it.
+
+The headline finding was real and is fixed. Everything else was worth doing.
+
+### The buyer signed the seller's escrow terms (`stellar/agent.ts`, fixed — was Critical)
+
+The escrow route is the one mode where the buyer keeps the power: the money sits
+in a claimable balance the buyer can reclaim until the release timer, and the
+seller can claim only after it. The old buyer agent computed that timer from the
+seller's own 402 header:
+
+```
+const releaseSeconds = Number(reqs.escrow?.releaseSeconds ?? 3600);
+```
+
+A seller could answer with `releaseSeconds: 0` (or negative — `Number()` accepts
+that too, and a missing field silently defaulted to an hour). The buyer would
+sign a balance whose refund predicate was already expired on arrival: the seller
+claims it immediately, no delivery, no refund. The amount, the vault address,
+and the asset came from the same untrusted header, unbounded. The seller-side
+`verifyEscrow()` hardening did not help — it runs on the money after the buyer
+has already locked it.
+
+Fix: `reviewSellerEscrowTerms()` in `stellar/escrow.ts` runs inside the SDK
+buyer path before any signature, against a buyer-side policy. The seller must
+*state* a release window — no silent default — and it must be inside the
+buyer's floor and cap (60s … 7 days by default, same 60s floor the seller's own
+gateway CLI enforces on routes). Amount must be positive and inside the buyer's
+ceiling; the vault address must be a valid account and on the buyer's allowlist
+if one is set; an issued asset must name a valid issuer, and a token *named*
+XLM but *issued* by someone is refused outright — that is not the ledger's
+XLM. `Policy.escrow` carries the buyer's rules so the MCP server enforces the
+same ceiling it already advertises.
+
+Tests: `stellar/escrow-policy-check.ts` (`npm run test:sec`) drives the real
+`PaydluxAgent.get` path against a scripted seller for every poisoned variant —
+zero, negative, missing, non-numeric, ten-year windows, oversized amounts,
+off-allowlist vaults, the impostor-XLM asset — asserting refusal before any
+signature and exactly one network request. The well-formed deal still passes
+the guard and reaches the ledger.
+
+### The buyer could be pointed at internal addresses (`stellar/net-guard.ts`, fixed — High)
+
+`PaydluxAgent.get` and the MCP `paydlux_payment_status` tool used plain
+`fetch()` on seller-supplied URLs: a hostile seller or a prompt-injected agent
+instruction could aim the buyer's machine at localhost, a private network, or a
+cloud metadata address. The repo already had the right discipline in
+`stellar/endpoint-probe.ts` (the reviewer said so) — the buying paths just never
+used it. New `guardedFetch` is now the one HTTP client for these paths:
+http(s) only, DNS resolved first, any private/internal answer refused,
+connection pinned to the validated address via a lookup override (SNI and
+certificate identity keep the real hostname), redirects returned as answers and
+never chased. Loopback dev against a local gateway is an explicit opt-in
+(`allowPrivateEndpoints`), not a default.
+
+Tests: `stellar/net-guard-check.ts` — metadata address, RFC1918, link-local,
+IPv6 loopback and unique-local literals, mixed DNS answers, non-http schemes,
+the pin itself, and a real loopback server proving the opt-in works and a 302
+is never followed.
+
+### The MCP buying tool did not run the spending policy itself (`stellar/mcp.ts`, fixed — High)
+
+`paydlux_check_payment` evaluated the policy; `paydlux_buy` did not. The safe
+sequence lived in prompt instructions, and prompt instructions are not a
+security boundary — an agent can call the buy tool first. Now every payment
+path in the SDK carries an `authorize` hook that `paydlux_buy` wires to the
+vault's own `PolicyEngine`, seeded from the ledger, evaluated against the price
+in the seller's 402 *after* it arrives and *before* anything is signed, parked
+or locked. Skipping `paydlux_check_payment` buys an agent nothing.
+
+### Spending history had a silent ceiling (`stellar/mcp.ts`, fixed — Medium)
+
+`spentTodayAll()` read at most 10 pages of 200 payment records and called
+whatever it saw "today's total". An account above 2,000 payments in a day looked
+under-budget. It now fails closed: if the scan cannot reach the start of the
+day, it throws and the budget tools refuse to answer rather than undercount.
+A wrong number that reads safe is worse than no number.
+
+### The shared helper showed the summary, not the transaction (`stellar/phone.ts`, fixed — Medium)
+
+`describeChallenge()` rendered the separately supplied `summary`, so a buggy
+integration could show one payment and get another signed: the hash check in
+`signChallenge()` proves the bytes are intact, not that the display matched
+them. (The phone app's own decoder — which the reviewer also checked — was
+already doing this right from the XDR; this was the shared TS helper.) The
+render now decodes the XDR itself, demands exactly one operation, and treats
+the summary only as a cross-check: any divergence prints as a warning naming
+each disagreeing field. Tests in `stellar/phone-check.ts` tamper with both the
+summary and the bytes and pin all three behaviours.
+
+### The phone app briefly held an extractable copy of the human key (`phone-app/xdr.js`, fixed — Medium)
+
+`importSecretSeedPair()` imported the seed a second time as an *extractable*
+WebCrypto key, purely to read back its public half — and the exported JWK
+carried the private scalar `d` along with it. The public half is now derived
+by pure arithmetic (SHA-512, clamp, scalar × base point over the twisted
+Edwards group, ~40 lines of BigInt): the seed is hashed, never exported, and
+no key object in the file is ever extractable. Oracle: the pure derivation is
+checked against `@stellar/stellar-sdk` on random seeds and pinned against the
+known all-zero-seed public key in `phone-app/xdr-check.ts`.
+
+### The buying tool advertised itself as non-destructive (`stellar/mcp.ts`, fixed — Medium)
+
+`paydlux_buy` carried `destructiveHint: false` while being able to lock buyer
+funds. MCP clients route on these hints. Now `destructiveHint: true`, and
+`stellar/mcp-check.ts` fails if it is ever relaxed.
+
+### The MCP process could read the human seeds (`stellar/cli.ts` + `stellar/mcp.ts`, fixed — High)
+
+The README said only the agent key is read by the MCP server. The loader
+disagreed: it parsed the whole vault file, principal and approver seeds
+included, to derive their public keys — the seeds entered the process even
+though nothing signs with them there. New command `paydlux agent-config
+--file paydlux-vault.json` writes an agent-only config: agent seed plus
+*public* keys for the human signers, nothing else, mode 0600. The MCP loader
+prefers that shape (`pubkeys` present, no human seeds in the file at all) and
+warns on the legacy shape until it is switched. On a fresh setup the buyer
+machine can now be handed a file that has no human secret to leak.
+
+### The EVM escrow trusts the seller's word (`contracts/`, documented — High, not shipped)
+
+`release()` accepts a delivery receipt signed by the payee — the party receiving
+the money. Self-attestation, not proof. This is the unshipped EVM prototype; the
+review itself recommended keeping it unshipped, and we agree, so the fix here is
+a `TRUST-MODEL WARNING` comment at the function plus this record. Shipping the
+EVM rails means replacing the release condition with buyer confirmation or an
+independently verifiable delivery oracle. The Stellar rails are a different
+mechanism — two claimants and a ledger predicate — and are unaffected.
+
+### These checks ran on no machine but mine (DevOps, fixed)
+
+No CI existed, and the review (correctly) refused to assume the suite passed.
+`.github/workflows/ci.yml` now runs typecheck, `forge test`, and the offline
+security suites on every push and pull request.
+
 ## Safe harbour
 
 Research done in good faith against testnet, following this policy, is

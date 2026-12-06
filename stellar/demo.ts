@@ -15,8 +15,8 @@ import { PaydluxAgent } from "./agent.ts";
 import { PolicyEngine } from "./policy.ts";
 import { ApprovalDesk, newPortalKey } from "./desk.ts";
 
-const GATEWAY_PORT = 4021;
-const DESK_PORT = 4022;
+const GATEWAY_PORT = Number(process.env.PAYDLUX_DEMO_PORT ?? 4021);   // set if a live `paydlux sell` already owns 4021
+const DESK_PORT = Number(process.env.PAYDLUX_DEMO_DESK_PORT ?? 4022);
 const ok = (m: string) => console.log("  ✅", m);
 const bad = (m: string) => { console.error("  ❌", m); process.exit(1); };
 const step = (m: string) => console.log("\n—", m);
@@ -50,7 +50,7 @@ const main = async () => {
   await gw.desk.listen(DESK_PORT);
   ok(`seller listening on :${GATEWAY_PORT}, approval desk on :${DESK_PORT}`);
 
-  const buyer = new PaydluxAgent({ agentKey: agent.secret() });
+  const buyer = new PaydluxAgent({ agentKey: agent.secret(), allowPrivateEndpoints: true }); // local demo gateway on 127.0.0.1
 
   step("3. agent asks for nothing — gets a 402 with terms");
   const bare = await buyer.get(`http://127.0.0.1:${GATEWAY_PORT}/api/data`);

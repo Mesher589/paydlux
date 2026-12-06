@@ -75,6 +75,15 @@ ok("every tool has a description", tools.tools.every((t: any) => (t.description 
   tools.tools.filter((t: any) => !(t.description ?? "").length).map((t: any) => t.name).join(", "));
 ok("input schemas are objects", tools.tools.every((t: any) => t.inputSchema?.type === "object" || !t.inputSchema));
 
+// 2a. PDX-09 (Dec 2026 audit): a tool that moves money must ANNOTATE itself
+// as destructive. Clients and UIs route on these hints; a payment marked
+// non-destructive gets the same caution as a search. Pin it forever.
+const buyTool = tools.tools.find((t: any) => t.name === "paydlux_buy");
+ok("paydlux_buy is annotated destructive", buyTool?.annotations?.destructiveHint === true,
+  JSON.stringify(buyTool?.annotations ?? {}));
+ok("paydlux_buy is not marked read-only", buyTool?.annotations?.readOnlyHint === false,
+  JSON.stringify(buyTool?.annotations ?? {}));
+
 // 2b. Prompts: not only what an agent may call, but the order it should call in.
 const prompts: any = await client.listPrompts();
 const pNames: string[] = prompts.prompts.map((p: any) => p.name);
