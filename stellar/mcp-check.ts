@@ -134,6 +134,15 @@ ok("unknown escrow id answers instead of throwing", !missing.isError && missing.
 const allRaw = [status.raw, rules.raw, over.raw, small.raw, recent.raw, esc.raw, missing.raw].join("\n");
 ok("no secret seed in any tool result", !/S[A-Z2-7]{55}/.test(allRaw), "a seed reached stdout");
 
+// PDX-14 (round-3): a status URL must belong to an origin this server actually
+// paid. On a fresh session NOTHING is paid, so an arbitrary URL is refused —
+// the tool may not be a "fetch any public endpoint" primitive.
+{
+  const st: any = await client.callTool({ name: "paydlux_payment_status", arguments: { status_url: "https://evil-caller.example/x", handle: "h1" } });
+  const txt = JSON.stringify(st);
+  ok("payment_status refuses a URL from an origin never paid", /refusing status_url/.test(txt) && /paydlux_buy/.test(txt), txt.slice(0, 200));
+}
+
 client.close();
 
 // 8. --read-only removes the tools that touch money.

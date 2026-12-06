@@ -31,6 +31,27 @@ jobs:
         run: npx tsx stellar/endpoint-probe-check.ts
       - name: policy engine
         run: npx tsx stellar/policy-check.ts
+      - name: daily-budget accounting + reservations (PDX-11/12)
+        run: npx tsx stellar/spend-account-check.ts
+      - name: escrow gateway end-to-end (testnet, friendbot-funded)
+        run: npx tsx stellar/escrow-gateway-check.ts
+      - name: MCP server contract (fixture vault — tools, stance, key isolation)
+        env:
+          PAYDLUX_CHECK_VAULT: ${{ runner.temp }}/paydlux-ci-vault.json
+        run: |
+          node -e '
+            const { Keypair } = require("@stellar/stellar-sdk");
+            const fs = require("fs");
+            const f = process.env.PAYDLUX_CHECK_VAULT;
+            fs.writeFileSync(f, JSON.stringify({
+              network: "testnet",
+              vault: Keypair.random().publicKey(),
+              keys: { principal: Keypair.random().secret(), approver: Keypair.random().secret(), agent: Keypair.random().secret() },
+            }));
+            fs.chmodSync(f, 0o600);
+          '
+          npx tsx stellar/mcp-check.ts
+          rm -f "$PAYDLUX_CHECK_VAULT"
       - name: approval summary vs signed bytes divergence (phone decoder)
         run: npx tsx phone-app/divergence-check.ts
       - name: secret scan of the tree (nothing live may ever be committed)

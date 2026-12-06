@@ -240,8 +240,16 @@ export function reviewSellerEscrowTerms(
   policy: BuyerEscrowPolicy = {},
   now: number = Math.floor(Date.now() / 1000),
 ): EscrowTermsReview {
-  const min = policy.minReleaseSeconds ?? 60;
-  const max = policy.maxReleaseSeconds ?? 7 * 24 * 3600;
+  const rawMin = policy.minReleaseSeconds, rawMax = policy.maxReleaseSeconds;
+  const numMin = rawMin == null ? 60 : Number(rawMin), numMax = rawMax == null ? 7 * 24 * 3600 : Number(rawMax);
+  if (!Number.isFinite(numMin) || numMin < 0)
+    return { ok: false, reason: `buyer policy minReleaseSeconds "${rawMin}" is not a non-negative number — refusing rather than comparing windows against garbage` };
+  if (!Number.isFinite(numMax) || numMax <= 0)
+    return { ok: false, reason: `buyer policy maxReleaseSeconds "${rawMax}" is not a positive number — refusing rather than comparing windows against garbage` };
+  if (numMin > numMax)
+    return { ok: false, reason: `buyer policy minReleaseSeconds (${numMin}) exceeds maxReleaseSeconds (${numMax}) — no window can satisfy both; refusing` };
+  const min = numMin;
+  const max = numMax;
 
   const rawRelease = reqs?.escrow?.releaseSeconds;
   if (rawRelease == null)
@@ -259,8 +267,11 @@ export function reviewSellerEscrowTerms(
     return { ok: false, reason: `seller asks for "${reqs?.maxAmountRequired}" — an escrow must state a positive amount` };
   if (policy.maxAmount == null)
     return { ok: false, reason: "buyer policy sets no escrow ceiling (escrowPolicy.maxAmount) — refusing to lock money with no number in mind" };
-  if (amount > policy.maxAmount)
-    return { ok: false, reason: `seller asks for ${amount}, above this buyer's escrow ceiling of ${policy.maxAmount}` };
+  const cap = Number(policy.maxAmount);
+  if (!Number.isFinite(cap) || cap <= 0)
+    return { ok: false, reason: `buyer policy maxAmount "${policy.maxAmount}" is not a positive number — refusing rather than comparing money against garbage` };
+  if (amount > cap)
+    return { ok: false, reason: `seller asks for ${amount}, above this buyer's escrow ceiling of ${cap}` };
 
   const vault = String(reqs?.escrow?.vault ?? reqs?.vault ?? "");
   if (!/^G[A-Z2-7]{55}$/.test(vault))

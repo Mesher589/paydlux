@@ -633,6 +633,71 @@ unshipped (agreed), get a clean CI run (done — the first run passed all eight
 jobs), and get independent human security testing before third-party funds
 (agreeing, and saying so publicly in our own disclosure above).
 
+## Round three: the budget itself was the hole (Dec 2026)
+
+Third pass on the same thread, prompted with "check again if you find something
+else". The auditor conceded every round-2 item and then aimed at the money
+invariant the previous rounds had left open: *an agent must not be able to
+exceed the owner's total daily budget by splitting purchases, using escrow, or
+racing itself.* Both new High findings were real. PDX-13's bypass — and the
+small correctness issues — were real too.
+
+### Escrow never touched the daily budget (PDX-11, High, fixed)
+
+The daily budget was counted from the **vault's** payments only, but escrow
+purchases are funded by the separate buyer account (`PAYDLUX_BUYER_SECRET`),
+through claimable-balance creations the payment feed never even shows. An
+agent with a buyer key could drain an unlimited amount through escrow while
+the budget sat at zero. Spending is now counted **per funding account and
+inclusive of escrow locks**: the buy check sums the vault's outflow AND the
+buyer account's payments + `claimable_balance_created` operations. Money into
+a lock counts the moment the lock is created, whether or not it is ever
+claimed — a lock is money spent until it is provably not.
+
+### Simultaneous buys doubled the budget (PDX-12, High, fixed)
+
+The budget check read the ledger; the ledger only knows CONFIRMED money; two
+purchases in the same instant both passed. Fixed with in-flight reservations:
+the moment a check passes, the amount is booked against (account, UTC day) —
+synchronously, so concurrent buys queue like a mutex (Node's single thread does
+the rest). Failed buys release their booking instantly; a booked reservation
+expires after the payment is certainly settled. The auditor asked for a test
+proving 100 simultaneous purchases cannot exceed the budget — that exact test
+is in `spend-account-check` and in CI. Scope is stated honestly: the book
+guards one server process (one MCP server per vault is the deployment); the
+ledger remains the ultimate authority.
+
+### Policy values were compared, never validated (PDX-13, Medium, fixed)
+
+`{"maxAmount": "invalid"}` poisoned the ceiling silently: `2.5 > "invalid"`
+is `false`, so the guard compared money against garbage and saw no problem.
+Every numeric escrow policy value (ceiling, both window bounds) must now be a
+finite positive number or the review refuses with "refusing rather than
+comparing money against garbage" — and an unsatisfiable `min > max` window
+refuses too.
+
+### The status tool could fetch any URL on earth (PDX-14, Medium, fixed)
+
+`paydlux_payment_status` accepted whatever `status_url` the model typed. The
+network guard kept it out of private space, but it was still a sanctioned
+arbitrary-URL fetch tool. Status URLs are now bound to the purchase: an origin
+becomes checkable only when `paydlux_buy` actually transacted with it.
+
+### The small print (PDX-15/16/17, fixed)
+
+The declared `maxBytes` guard option is now actually wired into the transport;
+the `Host` header now carries non-default ports; CI gained the suites it was
+missing — the spending-accounting suite, the escrow gateway end-to-end, and
+the full MCP server contract (run against an ephemeral random-key fixture
+vault, so CI needs no funded account and holds no secret).
+
+### The auditor's verdict on this round, and ours
+
+"Significant progress… would not yet certify the system for unrestricted
+third-party funds." We agree and have said the same in our own disclosure;
+the financial invariant the auditor named — *budget cannot be exceeded by
+splitting, escrow, or simultaneity* — is now both enforced and pinned by test.
+
 ## Safe harbour
 
 Research done in good faith against testnet, following this policy, is

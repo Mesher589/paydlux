@@ -20,14 +20,14 @@
 import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Asset, Keypair } from "@stellar/stellar-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { StellarVault, assetMatches, type Network } from "./vault.ts";
 import { PaydluxAgent, type PayResponse } from "./agent.ts";
 import { guardedFetch } from "./net-guard.ts";
-import { PolicyEngine, type Policy } from "./policy.ts";
+import { PolicyEngine, ReservationBook, type Policy } from "./policy.ts";
 import { readEscrow, escrowOutcome, pendingEscrows } from "./escrow.ts";
 
 const HOME = "https://paydlux.com";
@@ -136,33 +136,100 @@ async function vault(cfg: Cfg): Promise<StellarVault> {
  * throws, and every tool that reports a budget refuses to answer rather than
  * undercount. A wrong number that reads safe is worse than no number.
  */
-export async function spentTodayAll(v: StellarVault): Promise<{ total: number; byPayee: Record<string, number> }> {
+/**
+ * What left one Stellar ACCOUNT today, straight from the ledger.
+ *
+ * StellarVault.paidToday() answers for one payee. An agent asking "how much of
+ * my budget is left" means the total, and the in-RAM PolicyEngine counter resets
+ * on restart — a budget that reads as unspent after a restart is worse than no
+ * budget, so the honest number comes from Horizon. assetMatches is the same
+ * single comparison the rest of the codebase uses, so a native-XLM vault is not
+ * blind to its own money here.
+ *
+ * FAILS CLOSED (PDX-06): the old version stopped at 10 pages of 200 and called
+ * whatever it had seen "today's total" — an account with more traffic that day
+ * looked under-budget. Now: if the scan cannot reach the start of the day, it
+ * throws, and every tool that reports a budget refuses to answer rather than
+ * undercount. A wrong number that reads safe is worse than no number.
+ *
+ * GENERALISED (PDX-11, round-3 audit): escrow purchases are funded by the
+ * BUYER account (PAYDLUX_BUYER_SECRET), not the vault — counting only the
+ * vault's payments let a buyer drain the daily budget through escrow without
+ * the budget ever moving. So the accounting is per-account, the buyer account
+ * is counted alongside the vault, and `includeEscrowCreates` adds the
+ * claimable_balance_created operations: money INTO an escrow lock is money
+ * that left the funder's spending power the moment the balance was created,
+ * whether or not anyone ever claims it.
+ */
+export async function spentTodayFor(
+  network: Network,
+  address: string,
+  token: Asset,
+  opts: { includeEscrowCreates?: boolean; fetchFn?: typeof fetch } = {},
+): Promise<{ total: number; byPayee: Record<string, number> }> {
+  const f = opts.fetchFn ?? fetch;
   const start = new Date(); start.setUTCHours(0, 0, 0, 0);
   const byPayee: Record<string, number> = {};
   let total = 0;
   let cursor: string | undefined;
-  const base = v.network === "public" ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org";
+  const base = network === "public" ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org";
   const MAX_PAGES = 30; // 6,000 records — 3x the old ceiling, and now an honest one
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const url = `${base}/accounts/${v.address}/payments?order=desc&limit=200${cursor ? `&cursor=${cursor}` : ""}`;
-    const res = await fetch(url);
+  const overflow = (what: string) => new Error(
+    `ledger ${what} history exceeded ${MAX_PAGES * 200} records today without reaching the start of the day — ` +
+    `today's spending cannot be verified, so the budget check refuses to answer (fail closed). ` +
+    "If this account genuinely moves that many records, say so and raise the limit deliberately.");
+  let reachedStart = false;
+  for (let page = 0; page < MAX_PAGES && !reachedStart; page++) {
+    const url = `${base}/accounts/${address}/payments?order=desc&limit=200${cursor ? `&cursor=${cursor}` : ""}`;
+    const res = await f(url);
     if (!res.ok) throw new Error(`ledger payments query failed: ${res.status}`);
     const recs: any[] = (await res.json())?._embedded?.records ?? [];
-    if (!recs.length) return { total, byPayee };
+    if (!recs.length) { reachedStart = true; break; } // the account's whole history — nothing older to see
     for (const e of recs) {
-      if (new Date(e.created_at).getTime() < start.getTime()) return { total, byPayee };
+      if (new Date(e.created_at).getTime() < start.getTime()) { reachedStart = true; break; }
       if (e.type !== "payment" && e.type !== "claimable_balance_claim") continue;
-      if (e.from !== v.address) continue;      // money leaving the vault only
-      if (!assetMatches(v.token, e)) continue; // the vault's own token, incl. XLM
+      if (e.from !== address) continue;      // money leaving THIS account only
+      if (!assetMatches(token, e)) continue; // the vault's own token, incl. XLM
       total += Number(e.amount);
       byPayee[e.to] = (byPayee[e.to] ?? 0) + Number(e.amount);
     }
     cursor = recs[recs.length - 1].paging_token;
   }
-  throw new Error(
-    `ledger history exceeded ${MAX_PAGES * 200} records today without reaching the start of the day — ` +
-    `today's spending cannot be verified, so the budget check refuses to answer (fail closed). ` +
-    "If this vault genuinely moves that many payments, say so and raise the limit deliberately.");
+  if (!reachedStart) throw overflow("payments");
+
+  // Escrow locks: claimable_balance_created operations funded by this account.
+  if (opts.includeEscrowCreates) {
+    let escrow = 0;
+    let cur: string | undefined;
+    reachedStart = false;
+    for (let page = 0; page < MAX_PAGES && !reachedStart; page++) {
+      const url = `${base}/accounts/${address}/operations?order=desc&limit=200${cur ? `&cursor=${cur}` : ""}`;
+      const res = await f(url);
+      if (!res.ok) throw new Error(`ledger operations query failed: ${res.status}`);
+      const recs: any[] = (await res.json())?._embedded?.records ?? [];
+      if (!recs.length) { reachedStart = true; break; }
+      for (const o of recs) {
+        if (new Date(o.created_at).getTime() < start.getTime()) { reachedStart = true; break; }
+        if (o.type !== "claimable_balance_created" || o.from !== address) continue;
+        // Horizon gives the balance's asset canonically ("native" or "CODE:issuer").
+        // If we cannot classify it, COUNT it: an unknown-asset lock must never
+        // read as free money. (Over-counting only ever tightens the budget.)
+        const canon = typeof o.asset === "string" ? o.asset : (o.asset_type === "native" ? "native" : o.asset_type === "asset_type_credit_alphanum4" || o.asset_type === "asset_type_credit_alphanum12" ? `${o.asset_code}:${o.asset_issuer}` : "");
+        if (token.getAssetType() === "native" ? canon !== "" && canon !== "native"
+          : canon !== "" && canon !== `${token.getCode()}:${token.getIssuer()}`) continue;
+        escrow += Number((o.claimants ?? []).reduce((s: number, c: any) => s + Number(c.amount || 0), 0));
+      }
+      cur = recs[recs.length - 1].paging_token;
+    }
+    if (!reachedStart) throw overflow("escrow-creation operations");
+    total += escrow;
+  }
+  return { total, byPayee };
+}
+
+/** Vault-scoped wrapper kept for the read-only tools. */
+export async function spentTodayAll(v: StellarVault): Promise<{ total: number; byPayee: Record<string, number> }> {
+  return spentTodayFor(v.network, v.address, v.token, { includeEscrowCreates: true });
 }
 
 async function recentPayments(v: StellarVault, limit: number) {
@@ -210,6 +277,24 @@ function version(): string {
 
 export function buildServer(cfg: Cfg): McpServer {
   const policy = new PolicyEngine(cfg.policy);
+  // In-flight budget reservations (PDX-12) and the origins of status URLs that
+  // paydlux_buy actually issued (PDX-14). Both live for this server process —
+  // one MCP server per vault is the deployment shape; two processes on one
+  // vault would each need their own shared store, and the docs say so.
+  const book = new ReservationBook();
+  const paidOrigins = new Map<string, number>(); // origin -> last seen (ms); bounded below
+  const rememberOrigin = (raw: string | undefined | null) => {
+    if (!raw) return;
+    try {
+      const o = new URL(raw).origin;
+      if (paidOrigins.size > 200) { // evict the oldest; this is a memory cap, not security
+        let oldest: string | null = null, t = Infinity;
+        for (const [k, ts] of paidOrigins) if (ts < t) { t = ts; oldest = k; }
+        if (oldest) paidOrigins.delete(oldest);
+      }
+      paidOrigins.set(o, Date.now());
+    } catch { /* not a URL — nothing to remember */ }
+  };
   const server = new McpServer(
     {
       name: "paydlux",
@@ -376,6 +461,16 @@ export function buildServer(cfg: Cfg): McpServer {
       // out (PDX-09) — clients route on these hints.
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, async ({ url, body }) => {
+      // PDX-11/12 (round-3 audit), enforced INSIDE the buying call:
+      //  - The daily budget must cover BOTH funding accounts: vault payments
+      //    AND escrow locks created from the buyer account (PAYDLUX_BUYER_SECRET).
+      //  - Between reading the ledger and signing, the money is not yet visible
+      //    on it; two simultaneous buys would both pass the same budget read.
+      //    A ReservationBook books the amount the moment the check passes —
+      //    tryReserve is synchronous, so 100 concurrent buys queue like a mutex.
+      //  - Seller status origins are recorded here so paydlux_payment_status
+      //    only ever visits URLs this flow actually issued (PDX-14).
+      let held: string | null = null;
       const agent = new PaydluxAgent({
         agentKey: cfg.agentSeed,
         network: cfg.network,
@@ -402,10 +497,31 @@ export function buildServer(cfg: Cfg): McpServer {
           const to = t.vault ?? cfg.payee;
           if (!to) return "the seller named no paying account and no default payee is configured";
           const v = await vault(cfg);
-          const spent = await spentTodayAll(v); // throws (refusal) when history is unverifiable
-          policy.seedFromLedger(spent.total);
+          const spent = await spentTodayFor(cfg.network, v.address, v.token, { includeEscrowCreates: true });
+          // The buyer account funds escrow independently of the vault (the
+          // PAYDLUX_BUYER_SECRET out-of-band key). Its payments AND its escrow
+          // creations count against this vault's budget — otherwise escrow
+          // purchases simply never appear in the budget's ledger (PDX-11).
+          let buyerSpent = 0;
+          const buyerSecret = process.env.PAYDLUX_BUYER_SECRET;
+          if (buyerSecret) {
+            try {
+              const buyerAddr = Keypair.fromSecret(buyerSecret).publicKey();
+              if (buyerAddr !== v.address)
+                buyerSpent = (await spentTodayFor(cfg.network, buyerAddr, v.token, { includeEscrowCreates: true })).total;
+            } catch { /* unparseable buyer key: the agent's own path will report it */ }
+          }
+          policy.seedFromLedger(spent.total + buyerSpent);
           const verdict = policy.check({ amount: t.amount, payee: to });
-          return verdict.ok ? null : `${(verdict as any).rule}: ${(verdict as any).detail}`;
+          if (!verdict.ok) return `${(verdict as any).rule}: ${(verdict as any).detail}`;
+          // PDX-12: the ledger check above only sees CONFIRMED money. Reserve
+          // the in-flight amount NOW — synchronously after the last await, so
+          // concurrent buys cannot both claim the same remaining budget.
+          const room = policy.policy.dailyBudget - (spent.total + buyerSpent);
+          held = book.tryReserve(v.address, t.amount, room);
+          if (held === null)
+            return `daily_budget: ${t.amount} would exceed today's remaining ${Math.max(0, room - book.reserved(v.address)).toFixed(2)} once in-flight purchases (${book.reserved(v.address).toFixed(2)} reserved) are counted`;
+          return null;
         },
       });
       // Escrow routes are funded by the buyer's own account, never by the agent
@@ -413,6 +529,13 @@ export function buildServer(cfg: Cfg): McpServer {
       // server; without it the seller's refusal is reported as-is.
       const buyerKey = process.env.PAYDLUX_BUYER_SECRET;
       const res: PayResponse = await agent.get(url, { body, buyerKey });
+      // A failed buy gives its reservation straight back: a refusal must not
+      // cost any budget. A successful one keeps it until the TTL — the ledger
+      // will have caught up by then and takes over counting.
+      if (!res.ok || !res.tx) book.release(held);
+      // PDX-14: only origins this flow issued become checkable below.
+      rememberOrigin(url);
+      if (res.statusUrl) rememberOrigin(res.statusUrl);
       const needsApproval = !res.ok && (res.handle || res.statusUrl);
       return text({
         ok: res.ok,
@@ -436,13 +559,23 @@ export function buildServer(cfg: Cfg): McpServer {
 
     server.registerTool("paydlux_payment_status", {
       title: "Did the human approve?",
-      description: "One status check on a parked payment, using the status_url and handle paydlux_buy returned. Polls the seller's gateway, which needs no key. Returns the settled record (with the tx hash) once decided, or the current pending state.",
+      description: "One status check on a parked payment, using the status_url and handle paydlux_buy returned. Only URLs on an origin this server actually bought from are accepted — an arbitrary URL is refused. Polls the seller's gateway, which needs no key. Returns the settled record (with the tx hash) once decided, or the current pending state.",
       inputSchema: {
         status_url: z.string().url().describe("The status_url from paydlux_buy — never the desk link"),
         handle: z.string().describe("The payment handle from paydlux_buy"),
         wait_seconds: z.number().int().min(0).max(120).optional().describe("Keep polling up to this long inside the call. Default 0 = one check"),
       },
     }, async ({ status_url, handle, wait_seconds }) => {
+      // PDX-14 (round-3): status_url used to be whatever the caller typed. The
+      // network guard kept it off private addresses, but the tool was still a
+      // general-purpose "fetch any public URL and read the answer" primitive
+      // in an agent's hands. Now a status URL must belong to an origin this
+      // server actually paid — the seller's status endpoint lives on the
+      // seller's own origin, so this binds checks to the purchase flow.
+      let origin = "";
+      try { origin = new URL(status_url).origin; } catch { /* falls through to refusal below */ }
+      if (!paidOrigins.has(origin))
+        return text({ ok: false, reason: `refusing status_url on ${origin || "(unparseable URL)"}: paydlux_payment_status only checks URLs returned by paydlux_buy from this server. Run paydlux_buy first — never poll an arbitrary URL.` });
       // The status_url came from a seller's response — treat it as untrusted.
       // Guarded fetch: no private targets, no redirect chasing. (PDX-02.)
       const f = (u: string) => guardedFetch(u, {}, {});

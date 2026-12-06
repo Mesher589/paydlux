@@ -273,3 +273,67 @@ function positive(v: unknown, fallback: number): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
+
+/**
+ * In-flight spending reservations (PDX-12, the round-3 audit).
+ *
+ * The daily-budget check reads the ledger, but a payment we are signing RIGHT
+ * NOW is not in the ledger yet — two concurrent purchases read the same
+ * "spent today" total and both sail through a budget that only fits one.
+ * A reservation books the amount against (account, UTC day) the moment the
+ * check passes, BEFORE the ledger can see it.
+ *
+ * Atomic by construction: tryReserve() runs synchronously — if the caller has
+ * no `await` between reading `reserved()` and calling it, two callers cannot
+ * interleave (Node is single-threaded), so 100 simultaneous buys of the same
+ * budget resolve exactly like a mutex.
+ *
+ * Scope is honest: this guards ONE server process. Two processes sharing one
+ * vault would each keep their own book — the ledger is still the ultimate
+ * authority; the book only covers the window before it updates. Reservations
+ * expire after `ttlMs` (payment in flight), after which the ledger has taken
+ * over counting. Callers release immediately when a payment fails, so a
+ * refusal costs no budget at all.
+ */
+export class ReservationBook {
+  private held = new Map<string, { key: string; amount: number; exp: number }>();
+  private seq = 0;
+
+  constructor(public ttlMs = 5 * 60_000) {}
+
+  /** The key reservations live under: this account's current UTC-day bucket. */
+  static dayKey(account: string, at: number = Date.now()): string {
+    return `${account}|${new Date(at).toISOString().slice(0, 10)}`;
+  }
+
+  /** Sum of live reservations for this account's day (expired entries pruned). */
+  reserved(account: string, now: number = Date.now()): number {
+    const dayKey = ReservationBook.dayKey(account, now);
+    let sum = 0;
+    for (const [id, r] of this.held) {
+      if (r.exp <= now || r.key !== dayKey) { if (r.exp <= now) this.held.delete(id); continue; }
+      sum += r.amount;
+    }
+    return sum;
+  }
+
+  /**
+   * Check-and-book in one synchronous step: reserve `amount` against
+   * `account` only if `roomLeft` (budget minus ledger-spent minus already
+   * reserved) covers it. Returns an id for release(), or null — and books
+   * nothing — when there is no room. Fail closed, always.
+   */
+  tryReserve(account: string, amount: number, roomLeft: number, now: number = Date.now()): string | null {
+    if (!Number.isFinite(amount) || amount <= 0) return null; // an unpriceable request never gets budget
+    const reservedNow = this.reserved(account, now);
+    if (amount > roomLeft - reservedNow) return null;
+    const id = `r${++this.seq}`;
+    this.held.set(id, { key: ReservationBook.dayKey(account, now), amount, exp: now + this.ttlMs });
+    return id;
+  }
+
+  /** Give the budget back the moment a payment is known to have failed. */
+  release(id: string | null): void {
+    if (id) this.held.delete(id);
+  }
+}

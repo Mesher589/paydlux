@@ -79,6 +79,18 @@ const main = async () => {
   // It must now refuse — a bare SDK call may not lock an unlimited amount.
   bad("EMPTY policy refused — no ceiling means no deal (fail closed)", base, {}, /no escrow ceiling/);
   bad("policy without maxAmount (other limits set) still refused", base, { allowedVaults: [SELLER_VAULT] }, /no escrow ceiling/);
+  // PDX-13 (round-3): policy VALUES must be numbers. `maxAmount: "invalid"`
+  // used to sail past `amount > policy.maxAmount` because comparisons against
+  // garbage are false — the ceiling silently vanished.
+  bad('maxAmount: "invalid" refused (garbage never opens the gate)', base, { maxAmount: "invalid" as any }, /not a positive number/);
+  bad('maxAmount: "NaN"-ish refused', base, { maxAmount: "2O" as any }, /not a positive number/);
+  bad("maxAmount: -5 refused", base, { maxAmount: -5 }, /not a positive number/);
+  bad("maxAmount: Infinity refused", base, { maxAmount: Infinity }, /not a positive number/);
+  bad('minReleaseSeconds: "fast" refused', { ...base }, { maxAmount: 100, minReleaseSeconds: "fast" as any }, /minReleaseSeconds .*not a non-negative number/);
+  bad('maxReleaseSeconds: {} refused', { ...base }, { maxAmount: 100, maxReleaseSeconds: {} as any }, /maxReleaseSeconds .*not a positive number/);
+  bad("min > max window (unsatisfiable config) refused", { ...base }, { maxAmount: 100, minReleaseSeconds: 5000, maxReleaseSeconds: 3600 }, /no window can satisfy/);
+  ok("numeric-string maxAmount still works (2 <= 2.5 caps it)", !reviewSellerEscrowTerms(base, { maxAmount: "2" as any }).ok && /ceiling/.test((reviewSellerEscrowTerms(base, { maxAmount: "2" as any }) as any).reason));
+  ok("numeric-string maxAmount within ceiling passes", reviewSellerEscrowTerms(base, { maxAmount: "3" as any }).ok);
   ok("ceiling honoured at the exact limit (2.5 <= 2.5)", reviewSellerEscrowTerms(base, { maxAmount: 2.5 }).ok);
   const good = reviewSellerEscrowTerms(base, { maxAmount: 100 });
   ok("a well-formed deal passes and computes the window itself", good.ok && good.releaseAt > Math.floor(Date.now() / 1000) + 3500, JSON.stringify(good));

@@ -22,7 +22,7 @@ export type NetGuard = {
   /** injectable DNS (tests; same shape as the probe) */
   resolve?: (host: string) => Promise<string[]>;
   /** injectable transport (tests never touch the real network) */
-  transport?: (o: { host: string; port: number; path: string; method: string; body?: string; headers: Record<string, string>; timeoutMs: number; https: boolean })
+  transport?: (o: { host: string; port: number; path: string; method: string; body?: string; headers: Record<string, string>; timeoutMs: number; https: boolean; maxBytes: number })
     => Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>;
   maxBytes?: number;
   timeoutMs?: number;
@@ -44,11 +44,14 @@ const defaultTransport: NonNullable<NetGuard["transport"]> = (o) => new Promise(
   // have sent it as plain HTTP in the open. (Found by the round-2 re-audit,
   // Dec 2026 — it was port-based until then.)
   const mod = o.https ? https : http;
+  // Host header must carry a non-default port (PDX-16, round-3): virtual hosts
+  // and TLS frontends route on it, and an omitted port is a wrong request.
   const hostHeader = o.port && o.port !== 80 && o.port !== 443 ? `${o.host}:${o.port}` : o.host;
   // The lookup override is the pin: the TLS identity, SNI and Host header all
   // keep the real hostname (so certificates verify normally), while the
   // kernel is never allowed to re-resolve to a different, possibly private IP.
   const { "x-paydl-pin-ip": pin, ...clean } = o.headers;
+  clean.host = hostHeader;
   const pinned = String(pin ?? "");
   const req = mod.request({
     host: o.host, port: o.port, path: o.path, method: o.method,
@@ -60,7 +63,8 @@ const defaultTransport: NonNullable<NetGuard["transport"]> = (o) => new Promise(
     timeout: o.timeoutMs,
   }, (r) => {
     let buf = "", over = false;
-    r.on("data", (c) => { buf += c; if (buf.length > MAX_BYTES) { over = true; r.destroy(); } });
+    const cap = o.maxBytes > 0 ? o.maxBytes : MAX_BYTES;
+    r.on("data", (c) => { buf += c; if (buf.length > cap) { over = true; r.destroy(); } });
     r.on("end", () => res({ status: r.statusCode ?? 0, headers: r.headers, text: over ? "" : buf }));
   });
   req.on("timeout", () => { req.destroy(); rej(new Error("request timed out")); });
@@ -108,6 +112,7 @@ export async function guardedFetch(
     host, port, path: u.pathname + u.search, method: init.method ?? "GET",
     body: init.body, headers: { ...headers, "x-paydl-pin-ip": ip },
     timeoutMs: guard.timeoutMs ?? TIMEOUT, https: u.protocol === "https:",
+    maxBytes: guard.maxBytes ?? MAX_BYTES,
   });
   const text = res.text;
   return {
