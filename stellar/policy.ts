@@ -171,6 +171,13 @@ export class PolicyEngine {
    * property of the vault, not of the uptime of whichever machine ran `sell`.
    */
   seedFromLedger(amount: number, category?: string) {
+    // PDX-19 (round-4 audit): REPLACE the previous ledger snapshot, never
+    // append. Every buy-check seeds again, and appending counted the same
+    // confirmed money over and over (10 XLM on the ledger, two checks, policy
+    // believes 20 spent) — legitimate purchases refused by a phantom budget.
+    // Ledger seeds are identified by their payee marker; everything else this
+    // process genuinely recorded stays exactly where it is.
+    this.events = this.events.filter((e) => e.payee !== "ledger");
     if (!(amount > 0)) return;
     // One synthetic event at the start of the day: it counts toward the total
     // without pretending to be a payment this process can re-enact.

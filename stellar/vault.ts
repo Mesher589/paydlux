@@ -385,7 +385,10 @@ export class StellarVault {
       if (!recs.length) break;
       for (const e of recs) {
         if (new Date(e.created_at).getTime() < start.getTime()) return total.toFixed(7);
-        if (e.type !== "payment" && e.type !== "claimable_balance_claim") continue;
+        // Only `payment` records have to/from (live Horizon; claims are
+        // `claim_claimable_balance` and carry no `to` — the old second name in
+        // this filter never matched anything. Round-4 audit, PDX-18 family.)
+        if (e.type !== "payment") continue;
         if (e.to !== payee) continue;
         // Native XLM counts too. Skipping it here is how an XLM vault would pay
         // its whole daily budget and still be told it had the full budget left.

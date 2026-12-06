@@ -698,6 +698,72 @@ third-party funds." We agree and have said the same in our own disclosure;
 the financial invariant the auditor named — *budget cannot be exceeded by
 splitting, escrow, or simultaneity* — is now both enforced and pinned by test.
 
+## Round four: our fix was wrong, and our test agreed with it (Dec 2026)
+
+Fourth pass, same thread. The auditor compared our round-3 upload file by file
+and found that the round-3 fix itself was built on an invented API — and that
+our brand-new test suite agreed with the invention. Verdict line worth
+framing: *"The ledger accounting test currently gives false confidence because
+its mock does not reflect the real Horizon response."* Correct, and the most
+expensive class of bug we have hit: code and test sharing the same fiction.
+
+### Escrow accounting parsed a schema that does not exist (PDX-18, High, fixed)
+
+`spentTodayFor` filtered operations on `claimable_balance_created`, `o.from`,
+and summed `claimants[].amount`. Real Horizon answers `create_claimable_balance`,
+`source_account`, and a **top-level** `amount` (claimants carry only a
+destination and a predicate). Every field name was plausible and every one was
+wrong — so real escrow creates were skipped entirely and the escrow budget
+still read zero. The unit test passed because its mock used the same invented
+names. Fixed by fetching genuine Horizon `create_claimable_balance` records —
+one captured verbatim into `spend-account-check` from
+`horizon.stellar.org/operations/282858179518791685`, plus a live end-to-end
+run of the counter against mainnet — and pinning a negative test: the old
+fictional field names must now contribute *zero*, which the test suite could
+not distinguish before. The payments feed had the same family of bug
+(`claimable_balance_claim` vs the real `claim_claimable_balance`), in both
+`mcp.ts` and the seller-side `vault.ts` `paidToday` — dead branches in both,
+removed so the code only claims the schemas it has seen.
+
+New standing rule, from this finding: **an external schema is only known from a
+captured response.** Mocks may script behaviour around a capture; they may not
+define the field names.
+
+### A parked approval gave its budget straight back (PDX-12 again, High, fixed)
+
+The reservation release read `if (!res.ok) release`. But a payment waiting for
+the human's approval is *deliberately* returned `ok:false` with a handle —
+so every parked purchase freed its budget, and two parked approvals could ride
+the same room to a double spend. The rule is now three-way, exported as
+`keepReservation` and tested as a truth table: settled money keeps the
+reservation (ledger takes over), **parked money keeps it** (denials free it at
+TTL — minutes of over-tightening beat any under-counting), hard failures free
+it instantly.
+
+### "Any URL on a paid origin" was still a fetch-anything tool (PDX-14, Medium, fixed)
+
+Round 3 bound status checks to the *origin* of any buy request. An origin is
+not a grant: buy anything from a public host, then read any *other* path on it.
+The map now holds exactly `(handle → status_url)` as issued by a real
+`paydlux_buy`, and the status tool accepts that URL for that handle and nothing
+else.
+
+### The ledger snapshot accumulated instead of refreshing (PDX-19, Medium, fixed)
+
+Every buy check seeds the policy from the ledger; `seedFromLedger` appended a
+synthetic event each time, so one 10 XLM day became 20 XLM after two checks and
+legitimate purchases died at a phantom budget. Seeds now *replace* the previous
+snapshot (identified by its `payee: "ledger"` marker; genuine in-process
+records survive), pinned by test: three seeds of 10 count as 10.
+
+### What this round taught us about auditing
+
+The auditor's method — diff the upload against the last one, then check the
+fixes against external ground truth rather than against our own tests — found
+in one pass what we could not see in our own green suite. That is the whole
+argument for outside review, and the two High findings here were both in code
+written *as a response to the previous audit*.
+
 ## Safe harbour
 
 Research done in good faith against testnet, following this policy, is

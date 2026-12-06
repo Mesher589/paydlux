@@ -4,7 +4,7 @@
 //   PDX-11 — escrow is funded by the BUYER account, not the vault; the old
 //            daily budget only ever counted the vault's own payments, so
 //            escrow purchases drained money the budget never saw. The fix
-//            counts payments AND claimable_balance_created operations, for
+//            counts payments AND create_claimable_balance operations, for
 //            both accounts, through spentTodayFor().
 //   PDX-12 — two simultaneous buys read the same ledger total before either
 //            transaction lands, and both pass the same budget. The fix is a
@@ -16,8 +16,8 @@
 //
 // Run:  npx tsx stellar/spend-account-check.ts
 import { Asset, Keypair } from "@stellar/stellar-sdk";
-import { spentTodayFor } from "./mcp.ts";
-import { ReservationBook } from "./policy.ts";
+import { spentTodayFor, keepReservation } from "./mcp.ts";
+import { PolicyEngine, ReservationBook } from "./policy.ts";
 
 let fails = 0;
 const ok = (label: string, cond: boolean, detail = "") => {
@@ -56,16 +56,21 @@ const main = async () => {
     ok("vault payments today only (yesterday excluded)", total === 1.5, `total=${total}`);
   }
 
-  // (2) the PDX-11 core: an escrow lock created by the buyer account
+  // (2) the PDX-11 core: an escrow lock created by the buyer account.
+  //     PDX-18 (round-4): these records use the REAL Horizon operation schema
+  //     — type `create_claimable_balance`, funder in `source_account`, amount
+  //     in a top-level `amount`. The old mock shared the code's invented field
+  //     names (claimable_balance_created / from / claimants[].amount), so the
+  //     suite proved its own fiction and passed while real creates counted 0.
   {
     const f = fakeHorizon({
       payments: { [BUYER]: [
         { type: "payment", from: BUYER, to: SELLER, amount: "0.5", asset_type: "native", created_at: nowIso(), paging_token: "1" },
       ] },
       operations: { [BUYER]: [
-        { type: "claimable_balance_created", from: BUYER, asset: "native", created_at: nowIso(), paging_token: "10",
-          claimants: [{ amount: "2.25", destination: SELLER }, { amount: "0.75", destination: BUYER }] },
-        { type: "manage_buy_offer", from: BUYER, created_at: nowIso(), paging_token: "11" }, // irrelevant op
+        { type: "create_claimable_balance", source_account: BUYER, asset: "native", amount: "3.0000000", created_at: nowIso(), paging_token: "10",
+          claimants: [{ destination: SELLER, predicate: { unconditional: true } }] },
+        { type: "manage_buy_offer", source_account: BUYER, created_at: nowIso(), paging_token: "11" }, // irrelevant op
       ] },
     });
     const { total } = await spentTodayFor("testnet", BUYER, native, { fetchFn: f, includeEscrowCreates: true });
@@ -74,13 +79,41 @@ const main = async () => {
     ok("without includeEscrowCreates the lock is invisible (proves the old blind spot)", without === 0.5, `total=${without}`);
   }
 
+  // (2b) PDX-18 pinned against reality: a genuine Horizon capture, verbatim.
+  //      GET https://horizon.stellar.org/operations/282858179518791685
+  //      (captured live 2026-12-06; tx 98357bb2…, truncated to the fields the
+  //      counter reads). The round-4 auditor's rule: test the mock no more —
+  //      test what Horizon actually sends.
+  {
+    const CAPTURE = {
+      id: "282858179518791685", paging_token: "282858179518791685", transaction_successful: true,
+      source_account: "GD3ZN2T6QQMKLAGKKMWHHY4FITANVJBTREEJERHTWGWF2GSBPOSHGCLU",
+      type: "create_claimable_balance", type_i: 14, created_at: nowIso(),
+      transaction_hash: "98357bb24c781a69bd61443759de3331a058f406a9592703360061f50fc093c6",
+      sponsor: "GD3ZN2T6QQMKLAGKKMWHHY4FITANVJBTREEJERHTWGWF2GSBPOSHGCLU",
+      asset: "STARDUST:GD3ZN2T6QQMKLAGKKMWHHY4FITANVJBTREEJERHTWGWF2GSBPOSHGCLU",
+      amount: "3.7393037",
+      claimants: [{ destination: "GAG7QUSAFJDDBSZUGXYKIQXACVEI7TNBMJTXVDWHMODHVNXHDJ3A34Q7", predicate: { unconditional: true } }],
+    };
+    const CAP = CAPTURE.source_account;
+    const USDC_like = new Asset("STARDUST", "GD3ZN2T6QQMKLAGKKMWHHY4FITANVJBTREEJERHTWGWF2GSBPOSHGCLU");
+    const f = fakeHorizon({ operations: { [CAP]: [CAPTURE] } });
+    const { total } = await spentTodayFor("testnet", CAP, USDC_like, { fetchFn: f, includeEscrowCreates: true });
+    ok("verbatim Horizon capture counts exactly its top-level amount", Math.abs(total - 3.7393037) < 1e-9, `total=${total}`);
+    // And the same record read with the round-3 INVENTED names must count 0 —
+    // the test now tells real from fictional schema apart, which it couldn't before.
+    const FICTION = { ...CAPTURE, type: "claimable_balance_created", from: CAP, amount: undefined, claimants: [{ amount: "3.7393037", destination: CAP }] };
+    const { total: zero } = await spentTodayFor("testnet", CAP, USDC_like, { fetchFn: fakeHorizon({ operations: { [CAP]: [FICTION] } }), includeEscrowCreates: true });
+    ok("the old fictional field names contribute ZERO (mock can no longer lie)", zero === 0, `total=${zero}`);
+  }
+
   // (3) an escrow lock in a FOREIGN asset cannot silently join the XLM budget,
   //     and an unclassifiable one MUST (fail closed, over-count).
   {
     const f = fakeHorizon({
       operations: { [BUYER]: [
-        { type: "claimable_balance_created", from: BUYER, asset: "USDC:GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNO", created_at: nowIso(), paging_token: "1", claimants: [{ amount: "50", destination: SELLER }] },
-        { type: "claimable_balance_created", from: BUYER, created_at: nowIso(), paging_token: "2", claimants: [{ amount: "1", destination: SELLER }] }, // no asset field → counted, unknown-asset never reads as free
+        { type: "create_claimable_balance", source_account: BUYER, asset: "USDC:GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNO", amount: "50", created_at: nowIso(), paging_token: "1", claimants: [{ destination: SELLER, predicate: { unconditional: true } }] },
+        { type: "create_claimable_balance", source_account: BUYER, amount: "1", created_at: nowIso(), paging_token: "2", claimants: [{ destination: SELLER, predicate: { unconditional: true } }] }, // no asset field → counted, unknown-asset never reads as free
       ] },
     });
     const { total } = await spentTodayFor("testnet", BUYER, native, { fetchFn: f, includeEscrowCreates: true });
@@ -130,6 +163,43 @@ const main = async () => {
     const dayMs = 86400_000;
     ok("same day counts", Math.abs(book.reserved(VAULT, now) - 7) < 1e-9);
     ok("next UTC day starts fresh", book.reserved(VAULT, now + dayMs + 60_000) === 0);
+  }
+
+  console.log("\nround-4 findings pinned (PDX-12 parked approvals, PDX-19 snapshot)\n");
+
+  // (8) PDX-12 round-4: a PARKED approval (ok:false + handle) must keep its
+  //     reservation, or two parked buys ride the same room and a double
+  //     approval doubles the spend. Only a hard failure releases immediately.
+  {
+    ok("settled payment keeps the reservation", keepReservation({ ok: true, tx: "abc" }) === true);
+    ok("parked approval (handle) keeps the reservation", keepReservation({ ok: false, handle: "h1" }) === true);
+    ok("parked approval (statusUrl only) keeps the reservation", keepReservation({ ok: false, statusUrl: "https://seller.example/s/h1" }) === true);
+    ok("hard failure releases the reservation", keepReservation({ ok: false }) === false);
+    ok("ok without tx releases", keepReservation({ ok: true }) === false);
+    // The scenario the auditor described, end to end on the book: room 5, two
+    // parked 3.0 buys — the second must not get in while the first is pending.
+    const book = new ReservationBook();
+    const first = book.tryReserve(VAULT, 3, 5);
+    ok("first parked buy books 3 of 5", first !== null);
+    ok("second parked buy refused while first is pending", book.tryReserve(VAULT, 3, 5) === null);
+  }
+
+  // (9) PDX-19: repeated ledger seeds REPLACE, they never accumulate. The old
+  //     append-on-every-check made one 10 XLM day read as 20 after two checks.
+  {
+    const p = new PolicyEngine({ dailyBudget: 15, maxPerPayment: 12 });
+    p.seedFromLedger(10);
+    p.seedFromLedger(10);
+    p.seedFromLedger(10);
+    ok("three seeds of 10 count as 10, not 30", Math.abs(p.spentToday() - 10) < 1e-9, `spentToday=${p.spentToday()}`);
+    p.seedFromLedger(4);
+    ok("a smaller refresh replaces the snapshot", Math.abs(p.spentToday() - 4) < 1e-9, `spentToday=${p.spentToday()}`);
+    // Genuine in-process records survive a re-seed.
+    p.seedFromLedger(10);
+    p.record({ at: Date.now(), amount: 1, payee: SELLER });
+    ok("real spend survives the replace", Math.abs(p.spentToday() - 11) < 1e-9, `spentToday=${p.spentToday()}`);
+    const v = p.check({ amount: 3, payee: SELLER }); // 10+3 <= 15 → fits
+    ok("budget check uses the single snapshot", v.ok === true, JSON.stringify(v));
   }
 
   console.log(fails ? `\n${fails} FAILURES` : "\nall good");

@@ -157,7 +157,7 @@ async function vault(cfg: Cfg): Promise<StellarVault> {
  * vault's payments let a buyer drain the daily budget through escrow without
  * the budget ever moving. So the accounting is per-account, the buyer account
  * is counted alongside the vault, and `includeEscrowCreates` adds the
- * claimable_balance_created operations: money INTO an escrow lock is money
+ * create_claimable_balance operations: money INTO an escrow lock is money
  * that left the funder's spending power the moment the balance was created,
  * whether or not anyone ever claims it.
  */
@@ -187,7 +187,11 @@ export async function spentTodayFor(
     if (!recs.length) { reachedStart = true; break; } // the account's whole history — nothing older to see
     for (const e of recs) {
       if (new Date(e.created_at).getTime() < start.getTime()) { reachedStart = true; break; }
-      if (e.type !== "payment" && e.type !== "claimable_balance_claim") continue;
+      // Only `payment` records have from/to (verified against live Horizon).
+      // Claims are `claim_claimable_balance` — money ARRIVING, never subtracted
+      // here: a refund of a lock we already counted keeps counting as spent.
+      // Conservative on purpose (over-count only tightens the budget).
+      if (e.type !== "payment") continue;
       if (e.from !== address) continue;      // money leaving THIS account only
       if (!assetMatches(token, e)) continue; // the vault's own token, incl. XLM
       total += Number(e.amount);
@@ -197,7 +201,7 @@ export async function spentTodayFor(
   }
   if (!reachedStart) throw overflow("payments");
 
-  // Escrow locks: claimable_balance_created operations funded by this account.
+  // Escrow locks: create_claimable_balance operations funded by this account.
   if (opts.includeEscrowCreates) {
     let escrow = 0;
     let cur: string | undefined;
@@ -210,14 +214,19 @@ export async function spentTodayFor(
       if (!recs.length) { reachedStart = true; break; }
       for (const o of recs) {
         if (new Date(o.created_at).getTime() < start.getTime()) { reachedStart = true; break; }
-        if (o.type !== "claimable_balance_created" || o.from !== address) continue;
+        // PDX-18 (round-4 audit): the REAL Horizon operation is
+        // `create_claimable_balance`, funder in `source_account`, amount in a
+        // TOP-LEVEL `amount` field — not `claimable_balance_created` / `from` /
+        // summed claimants (claimants carry destination+predicate only).
+        // Pinned against a live capture in spend-account-check.
+        if (o.type !== "create_claimable_balance" || o.source_account !== address) continue;
         // Horizon gives the balance's asset canonically ("native" or "CODE:issuer").
         // If we cannot classify it, COUNT it: an unknown-asset lock must never
         // read as free money. (Over-counting only ever tightens the budget.)
         const canon = typeof o.asset === "string" ? o.asset : (o.asset_type === "native" ? "native" : o.asset_type === "asset_type_credit_alphanum4" || o.asset_type === "asset_type_credit_alphanum12" ? `${o.asset_code}:${o.asset_issuer}` : "");
         if (token.getAssetType() === "native" ? canon !== "" && canon !== "native"
           : canon !== "" && canon !== `${token.getCode()}:${token.getIssuer()}`) continue;
-        escrow += Number((o.claimants ?? []).reduce((s: number, c: any) => s + Number(c.amount || 0), 0));
+        escrow += Number(o.amount);
       }
       cur = recs[recs.length - 1].paging_token;
     }
@@ -230,6 +239,17 @@ export async function spentTodayFor(
 /** Vault-scoped wrapper kept for the read-only tools. */
 export async function spentTodayAll(v: StellarVault): Promise<{ total: number; byPayee: Record<string, number> }> {
   return spentTodayFor(v.network, v.address, v.token, { includeEscrowCreates: true });
+}
+
+/**
+ * PDX-12 round-4, pure and testable: does a buy response still need its budget
+ * reservation? A settled payment (ok + tx) and a PARKED approval (ok:false but
+ * a handle/statusUrl came back) both keep the money reserved — only a hard
+ * failure gives the budget back immediately.
+ */
+export function keepReservation(res: { ok: boolean; tx?: unknown; handle?: string; statusUrl?: string }): boolean {
+  if (res.ok && res.tx) return true;
+  return !res.ok && !!(res.handle || res.statusUrl);
 }
 
 async function recentPayments(v: StellarVault, limit: number) {
@@ -277,23 +297,22 @@ function version(): string {
 
 export function buildServer(cfg: Cfg): McpServer {
   const policy = new PolicyEngine(cfg.policy);
-  // In-flight budget reservations (PDX-12) and the origins of status URLs that
-  // paydlux_buy actually issued (PDX-14). Both live for this server process —
+  // In-flight budget reservations (PDX-12) and the exact status URLs that
+  // paydlux_buy issued (PDX-14). Both live for this server process —
   // one MCP server per vault is the deployment shape; two processes on one
   // vault would each need their own shared store, and the docs say so.
   const book = new ReservationBook();
-  const paidOrigins = new Map<string, number>(); // origin -> last seen (ms); bounded below
-  const rememberOrigin = (raw: string | undefined | null) => {
-    if (!raw) return;
-    try {
-      const o = new URL(raw).origin;
-      if (paidOrigins.size > 200) { // evict the oldest; this is a memory cap, not security
-        let oldest: string | null = null, t = Infinity;
-        for (const [k, ts] of paidOrigins) if (ts < t) { t = ts; oldest = k; }
-        if (oldest) paidOrigins.delete(oldest);
-      }
-      paidOrigins.set(o, Date.now());
-    } catch { /* not a URL — nothing to remember */ }
+  // PDX-14 round-4: an ORIGIN is not a grant — a caller that buys anything from
+  // a public origin could then read any OTHER path on it. What may be polled
+  // next is exactly (handle -> status_url) as issued by a buy, nothing else.
+  const issuedStatus = new Map<string, string>(); // handle -> exact status_url
+  const rememberStatus = (handle: string | undefined | null, statusUrl: string | undefined | null) => {
+    if (!statusUrl) return;
+    issuedStatus.set(handle ?? "", statusUrl);
+    if (issuedStatus.size > 500) { // memory cap, not security: evict oldest
+      const oldest = issuedStatus.keys().next().value;
+      if (oldest !== undefined) issuedStatus.delete(oldest);
+    }
   };
   const server = new McpServer(
     {
@@ -529,13 +548,16 @@ export function buildServer(cfg: Cfg): McpServer {
       // server; without it the seller's refusal is reported as-is.
       const buyerKey = process.env.PAYDLUX_BUYER_SECRET;
       const res: PayResponse = await agent.get(url, { body, buyerKey });
-      // A failed buy gives its reservation straight back: a refusal must not
-      // cost any budget. A successful one keeps it until the TTL — the ledger
-      // will have caught up by then and takes over counting.
-      if (!res.ok || !res.tx) book.release(held);
-      // PDX-14: only origins this flow issued become checkable below.
-      rememberOrigin(url);
-      if (res.statusUrl) rememberOrigin(res.statusUrl);
+      // PDX-12 round-4: a payment PARKED for human approval returns ok:false
+      // with a handle on purpose — the old blanket release on !res.ok handed
+      // its budget straight back, so two parked approvals could ride the same
+      // room and a double approval doubled the spend. A parked payment KEEPS
+      // its reservation: if approved, the ledger takes over counting; if
+      // denied, the TTL frees it minutes later. Over-counting a denial for a
+      // few minutes tightens the budget — releasing a pending one loosens it.
+      if (!keepReservation(res)) book.release(held);
+      // PDX-14: only this exact status URL, for this exact handle, is pollable.
+      rememberStatus(res.handle, res.statusUrl);
       const needsApproval = !res.ok && (res.handle || res.statusUrl);
       return text({
         ok: res.ok,
@@ -559,23 +581,27 @@ export function buildServer(cfg: Cfg): McpServer {
 
     server.registerTool("paydlux_payment_status", {
       title: "Did the human approve?",
-      description: "One status check on a parked payment, using the status_url and handle paydlux_buy returned. Only URLs on an origin this server actually bought from are accepted — an arbitrary URL is refused. Polls the seller's gateway, which needs no key. Returns the settled record (with the tx hash) once decided, or the current pending state.",
+      description: "One status check on a parked payment, using the status_url and handle paydlux_buy returned. Only the exact status_url issued for that exact handle is accepted — any other URL, even on the same server, is refused. Polls the seller's gateway, which needs no key. Returns the settled record (with the tx hash) once decided, or the current pending state.",
       inputSchema: {
         status_url: z.string().url().describe("The status_url from paydlux_buy — never the desk link"),
         handle: z.string().describe("The payment handle from paydlux_buy"),
         wait_seconds: z.number().int().min(0).max(120).optional().describe("Keep polling up to this long inside the call. Default 0 = one check"),
       },
     }, async ({ status_url, handle, wait_seconds }) => {
-      // PDX-14 (round-3): status_url used to be whatever the caller typed. The
-      // network guard kept it off private addresses, but the tool was still a
-      // general-purpose "fetch any public URL and read the answer" primitive
-      // in an agent's hands. Now a status URL must belong to an origin this
-      // server actually paid — the seller's status endpoint lives on the
-      // seller's own origin, so this binds checks to the purchase flow.
-      let origin = "";
-      try { origin = new URL(status_url).origin; } catch { /* falls through to refusal below */ }
-      if (!paidOrigins.has(origin))
-        return text({ ok: false, reason: `refusing status_url on ${origin || "(unparseable URL)"}: paydlux_payment_status only checks URLs returned by paydlux_buy from this server. Run paydlux_buy first — never poll an arbitrary URL.` });
+      // PDX-14 round-3/4: status_url used to be whatever the caller typed, then
+      // "any URL on a paid origin" — still a fetch-whatever primitive, because
+      // an origin is not a grant. Now the check is exact: this handle, this URL,
+      // both as issued together by a paydlux_buy from this server process.
+      let issued: string | undefined, wanted = "", exact = false;
+      for (const [h, u] of issuedStatus) {
+        if (h === handle) { issued = u; break; }
+      }
+      try {
+        wanted = new URL(status_url).href;
+        exact = !!issued && new URL(issued).href === wanted;
+      } catch { /* unparseable status_url → falls through to refusal */ }
+      if (!exact)
+        return text({ ok: false, reason: `refusing status_url for handle "${handle}": paydlux_payment_status only checks the exact status_url that paydlux_buy issued for that exact handle. Run paydlux_buy first — never poll an arbitrary URL.` });
       // The status_url came from a seller's response — treat it as untrusted.
       // Guarded fetch: no private targets, no redirect chasing. (PDX-02.)
       const f = (u: string) => guardedFetch(u, {}, {});
