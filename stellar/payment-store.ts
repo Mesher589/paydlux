@@ -162,6 +162,9 @@ export class PaymentStore {
   release(reservationId: string) {
     this.db.prepare("UPDATE reservations SET state='released', expires_at=NULL WHERE id=?").run(reservationId);
   }
+  releaseForPayment(paymentId: string) {
+    this.db.prepare("UPDATE reservations SET state='released', expires_at=NULL WHERE payment_id=? AND state IN ('held','parked','decided')").run(paymentId);
+  }
 
   /** What the budget arithmetic must still count for an account, NOW. */
   heldTotalFor(account: string, now = Date.now()): number {
@@ -182,6 +185,39 @@ export class PaymentStore {
        WHERE r.state IN ('held','parked') AND p.state IN ${OPEN_SQL} AND p.handle IS NOT NULL`).all(...OPEN_STATES) as unknown as { handle: string; statusUrl: string | null; account: string; amount: number }[];
   }
   findByIdem(key: string): PaymentRow | undefined { return this.db.prepare("SELECT * FROM payments WHERE idem_key=?").get(key) as any; }
+  /** Rows a reconciliation engine must resolve: submitted/unknown with a hash. */
+  unreconciled(): PaymentRow[] {
+    return this.db.prepare(`SELECT * FROM payments WHERE state IN ('SUBMITTED','UNKNOWN') ORDER BY created_at`).all() as unknown as PaymentRow[];
+  }
+}
+
+/**
+ * P0.3/P1.3 — the reconciliation engine. For every SUBMITTED/UNKNOWN payment
+ * carrying a transaction hash, ask the ledger (not the seller, not the agent)
+ * whether that transaction exists. It does → CONFIRMED; the ledger takes
+ * over counting and the provisional hold's job is done. A 404 changes
+ * NOTHING: Horizon can lag, a 404 today does not make tomorrow's money
+ * un-spent — UNKNOWN keeps its hold until positive proof arrives. An engine
+ * that resolves absence into failure is how double-spends are born.
+ */
+export async function reconcileStore(
+  store: PaymentStore, network: "public" | "testnet", fetchFn: typeof fetch = fetch,
+): Promise<string[]> {
+  const base = network === "public" ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org";
+  const settled: string[] = [];
+  for (const p of store.unreconciled()) {
+    if (!p.tx_hash) continue; // no hash to prove with: hold stays (correctly) until the ledger tells us
+    try {
+      const r = await fetchFn(`${base}/transactions/${p.tx_hash}`);
+      if (r.ok) {
+        if (store.transition(p.id, "CONFIRMED", ["SUBMITTED", "UNKNOWN"], { tx_hash: p.tx_hash })) {
+          store.releaseForPayment(p.id); // the ledger counts it now; the provisional hold's job is done
+          settled.push(p.id);
+        }
+      }
+    } catch { /* unreachable ledger is a reason to HOLD, never to guess */ }
+  }
+  return settled;
 }
 
 export interface PaymentRow {

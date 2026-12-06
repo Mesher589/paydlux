@@ -28,7 +28,7 @@ import { StellarVault, assetMatches, type Network } from "./vault.ts";
 import { PaydluxAgent, type PayResponse } from "./agent.ts";
 import { guardedFetch } from "./net-guard.ts";
 import { PolicyEngine, ReservationBook, type Policy } from "./policy.ts";
-import { PaymentStore, IdempotencyConflict, deriveIdemKey } from "./payment-store.ts";
+import { PaymentStore, IdempotencyConflict, deriveIdemKey, reconcileStore } from "./payment-store.ts";
 import { readEscrow, escrowOutcome, pendingEscrows } from "./escrow.ts";
 
 const HOME = "https://paydlux.com";
@@ -162,6 +162,36 @@ async function vault(cfg: Cfg): Promise<StellarVault> {
  * that left the funder's spending power the moment the balance was created,
  * whether or not anyone ever claims it.
  */
+/**
+ * Canonical form of a record's asset: "native" | "CODE:issuer" | "" | null.
+ * "" = a shape Horizon emitted we can reclassify only weakly; null = a shape
+ * we cannot classify at all (e.g. Soroban contract assets). Callers that
+ * spend money treat unknown as COUNTED — an asset we cannot name must never
+ * read as free. (P0.3; shapes from captured records in stellar/cap_*.json.)
+ */
+export function canonAsset(rec: any): string | null {
+  if (typeof rec.asset === "string") return rec.asset === "native" ? "native" : rec.asset; // payments-feed style
+  const t: string = rec.asset_type ?? "";
+  if (t === "native") return "native";
+  const code = rec.asset_code, iss = rec.asset_issuer;
+  if ((t === "credit_alphanum4" || t === "credit_alphanum12" || t === "asset_type_credit_alphanum4" || t === "asset_type_credit_alphanum12") && code && iss)
+    return `${code}:${iss}`;
+  return null;
+}
+export function tokenCanon(token: Asset): string {
+  return token.getAssetType() === "native" ? "native" : `${token.getCode()}:${token.getIssuer()}`;
+}
+/** true when the record's asset is (or might be) our token — unknown counts. */
+export function assetMayMatch(token: Asset, rec: any): boolean {
+  const c = canonAsset(rec);
+  return c === null || c === "" || c === tokenCanon(token);
+}
+/** the SOURCE (given) asset of a path payment, canon'd under the same rule */
+function srcAssetMayMatch(token: Asset, rec: any): boolean {
+  const proxy = { asset_type: rec.source_asset_type, asset_code: rec.source_asset_code, asset_issuer: rec.source_asset_issuer, asset: rec.source_asset };
+  return assetMayMatch(token, proxy);
+}
+
 export async function spentTodayFor(
   network: Network,
   address: string,
@@ -192,11 +222,25 @@ export async function spentTodayFor(
       // Claims are `claim_claimable_balance` — money ARRIVING, never subtracted
       // here: a refund of a lock we already counted keeps counting as spent.
       // Conservative on purpose (over-count only tightens the budget).
-      if (e.type !== "payment") continue;
       if (e.from !== address) continue;      // money leaving THIS account only
-      if (!assetMatches(token, e)) continue; // the vault's own token, incl. XLM
-      total += Number(e.amount);
-      byPayee[e.to] = (byPayee[e.to] ?? 0) + Number(e.amount);
+      if (e.type === "payment") {
+        if (!assetMatches(token, e)) continue; // the vault's own token, incl. XLM
+        total += Number(e.amount);
+        byPayee[e.to] = (byPayee[e.to] ?? 0) + Number(e.amount);
+        continue;
+      }
+      // P0.3: a path payment leaving this account is a SPEND too — what we
+      // GAVE is `source_amount` in the `source_asset_*` fields (captured from
+      // mainnet: cap_path_payment*.json; the `amount`/`asset` fields describe
+      // what the DESTINATION received, a different asset, and must not be
+      // counted here). Unknown source asset → counted; a provably-different
+      // one → not ours to count.
+      if (e.type === "path_payment_strict_send" || e.type === "path_payment_strict_receive") {
+        if (!srcAssetMayMatch(token, e)) continue;
+        const gave = Number(e.source_amount ?? e.amount);
+        total += gave;
+        byPayee[e.to] = (byPayee[e.to] ?? 0) + gave;
+      }
     }
     cursor = recs[recs.length - 1].paging_token;
   }
@@ -220,14 +264,29 @@ export async function spentTodayFor(
         // TOP-LEVEL `amount` field — not `claimable_balance_created` / `from` /
         // summed claimants (claimants carry destination+predicate only).
         // Pinned against a live capture in spend-account-check.
-        if (o.type !== "create_claimable_balance" || o.source_account !== address) continue;
         // Horizon gives the balance's asset canonically ("native" or "CODE:issuer").
         // If we cannot classify it, COUNT it: an unknown-asset lock must never
         // read as free money. (Over-counting only ever tightens the budget.)
-        const canon = typeof o.asset === "string" ? o.asset : (o.asset_type === "native" ? "native" : o.asset_type === "asset_type_credit_alphanum4" || o.asset_type === "asset_type_credit_alphanum12" ? `${o.asset_code}:${o.asset_issuer}` : "");
-        if (token.getAssetType() === "native" ? canon !== "" && canon !== "native"
-          : canon !== "" && canon !== `${token.getCode()}:${token.getIssuer()}`) continue;
-        escrow += Number(o.amount);
+        if (o.type === "create_claimable_balance" && o.source_account === address) {
+          if (assetMayMatch(token, o)) escrow += Number(o.amount);
+          continue;
+        }
+        // P0.3: clawback — the ASSET ISSUER takes balance back from us. It is
+        // not our agent spending, but it is our token leaving, and an
+        // uncounted disappearance loosens the budget against the money that
+        // actually remains. Counted (captured on testnet: cap_clawback_testnet.json).
+        if (o.type === "clawback" && o.from === address) {
+          if (assetMayMatch(token, o)) escrow += Number(o.amount);
+          continue;
+        }
+        // P0.3: account_merge. The protocol refuses to merge an account whose
+        // trustlines hold a non-zero balance, so a token budget cannot be
+        // merged away — captured record (cap_account_merge.json) contributes
+        // zero. For a NATIVE budget though, a merge sweeps every remaining
+        // stroop and the record carries no amount to count: unverifiable
+        // native spend → refuse the budget answer (fail closed).
+        if (o.type === "account_merge" && o.source_account === address && token.getAssetType() === "native")
+          throw new Error(`account ${address} was merged today — its native balance left with no countable record, so the budget cannot be verified (fail closed)`);
       }
       cur = recs[recs.length - 1].paging_token;
     }
@@ -335,6 +394,13 @@ export function buildServer(cfg: Cfg): McpServer {
       rememberStatus(p.handle, p.statusUrl);
     }
     if (reseeded) console.error(`paydlux mcp: recovered ${reseeded} parked payment(s) from ${storePath}; their budget stays held until decided.`);
+    // P0.3/P1.3: ask the LEDGER about every submitted/unknown payment at boot
+    // and hourly after — proof settles holds; silence never releases them.
+    void reconcileStore(store, cfg.network as "public" | "testnet").then((s) => {
+      if (s.length) console.error(`paydlux mcp: reconciled ${s.length} payment(s) against the ledger.`);
+    }).catch(() => { /* offline boot: holds stand, next pass will look again */ });
+    const timer = setInterval(() => { void reconcileStore(store!, cfg.network as "public" | "testnet").catch(() => {}); }, 3_600_000);
+    timer.unref?.();
   } else if (!cfg.readOnly) {
     console.error(`paydlux mcp: WARNING — no PAYDLUX_STATE_DB: reservations and approvals live only in RAM; a restart drops them (roadmap P0.1). Set PAYDLUX_STATE_DB=<path> for durable state.`);
   }
@@ -606,13 +672,16 @@ export function buildServer(cfg: Cfg): McpServer {
       // failure frees the durable reservation too — durability must not turn
       // failures into permanent holds.
       if (store && dctxRef.v) {
-        if (!keepReservation(res)) {
-          store.transition(dctxRef.v!.paymentId, "FAILED_DEFINITIVE", ["RECEIVED", "VALIDATED", "RESERVED"], { result_json: JSON.stringify({ reason: res.reason ?? res.error ?? null }) });
-          store.release(dctxRef.v!.reservationId);
-        }
         if (res.ok && res.tx) {
           store.transition(dctxRef.v!.paymentId, "SUBMITTED", ["RECEIVED", "VALIDATED", "RESERVED"]);
           store.transition(dctxRef.v!.paymentId, "CONFIRMED", ["SUBMITTED"], { tx_hash: String(res.tx) });
+          store.release(dctxRef.v!.reservationId); // ledger now counts it; the provisional hold's job is done
+        } else if (res.ok) {
+          // 200 but no tx to prove settlement: the ledger decides, not the seller.
+          store.transition(dctxRef.v!.paymentId, "UNKNOWN", ["RECEIVED", "VALIDATED", "RESERVED"]);
+        } else if (!keepReservation(res)) {
+          store.transition(dctxRef.v!.paymentId, "FAILED_DEFINITIVE", ["RECEIVED", "VALIDATED", "RESERVED"], { result_json: JSON.stringify({ reason: res.reason ?? res.error ?? null }) });
+          store.release(dctxRef.v!.reservationId);
         }
       }
       // PDX-14: only this exact status URL, for this exact handle, is pollable.

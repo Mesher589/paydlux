@@ -4,7 +4,7 @@
  * each one is written to FAIL if the durability or the idempotency guard is
  * removed. Run: npx tsx stellar/payment-store-check.ts
  */
-import { PaymentStore, IdempotencyConflict, deriveIdemKey, OPEN_STATES } from "./payment-store.ts";
+import { PaymentStore, IdempotencyConflict, deriveIdemKey, reconcileStore, OPEN_STATES } from "./payment-store.ts";
 import { mkdtempSync, writeFileSync, chmodSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,6 +123,32 @@ const begin = (s: PaymentStore, key: string, amount: number, seed?: string) =>
   ok("deriveIdemKey is stable per (url,body,vault) and differs per body",
     deriveIdemKey("u", "b", ACCT) === deriveIdemKey("u", "b", ACCT) && deriveIdemKey("u", "b", ACCT) !== deriveIdemKey("u", "B", ACCT));
   s3.close();
+}
+
+// (16) P0.3/P1.3 reconcile: proof from the ledger settles holds; absence never does.
+{
+  console.log("\n(16) reconcile: the ledger decides\n");
+  const s2 = new PaymentStore(":memory:");
+  const rj = s2.beginBuy({ idemKey: "rc-1", payloadSeed: "url:rc-1", account: ACCT, amount: 1, url: "https://seller.example/rc-1" });
+  s2.transition((rj as any).paymentId, "SUBMITTED", ["RECEIVED"], { tx_hash: "0".repeat(64) });
+  const fourOhFour = (async () => ({ ok: false, status: 404 })) as unknown as typeof fetch;
+  const settled404 = await reconcileStore(s2, "testnet", fourOhFour);
+  ok("404 from Horizon changes NOTHING (absence is not failure)",
+    settled404.length === 0 && s2.findByIdem("rc-1")!.state === "SUBMITTED", s2.findByIdem("rc-1")!.state);
+  ok("the reservation stays held while UNKNOWN", s2.heldTotalFor(ACCT) === 1, String(s2.heldTotalFor(ACCT)));
+  let threw = false;
+  try { await reconcileStore(s2, "testnet", async () => { throw new Error("network down"); }); } catch { threw = true; }
+  ok("fetch errors inside the loop never throw (holds stand, retry later)",
+    !threw && s2.findByIdem("rc-1")!.state === "SUBMITTED");
+  // a real, immutable testnet transaction (the P0.3 clawback capture's tx): proof -> CONFIRMED + release
+  const clawTx = "f36603a4337ff92ff54f8ba828bba838351fcb21b8b52d008b90dc192fe85e7d";
+  const rj2 = s2.beginBuy({ idemKey: "rc-2", payloadSeed: "url:rc-2", account: ACCT, amount: 2, url: "https://seller.example/rc-2" });
+  s2.transition((rj2 as any).paymentId, "UNKNOWN", ["RECEIVED"], { tx_hash: clawTx });
+  const settled = await reconcileStore(s2, "testnet"); // REAL fetch: that tx exists forever on testnet
+  ok("ledger proof (real testnet tx) resolves UNKNOWN to CONFIRMED and releases the hold",
+    settled.includes((rj2 as any).paymentId) && s2.findByIdem("rc-2")!.state === "CONFIRMED" && s2.heldTotalFor(ACCT) === 1,
+    `settled=${settled.length} state=${s2.findByIdem("rc-2")!.state} held=${s2.heldTotalFor(ACCT)}`);
+  s2.close();
 }
 
 console.log(fails ? `\n${fails} FAILURES` : "\nall good");

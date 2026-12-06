@@ -77,14 +77,16 @@ below are mostly per-user questions, not our custody problem.
       (reservation book + the 100-concurrent-buys test, in CI since Dec 2026).
 - [x] A payment waiting for the human's approval keeps its budget held until a
       decision arrives — a five-minute timeout is not a failure (round 5).
-- [ ] Reservations survive a restart and multiple server instances.
-      Today they live in one process's memory; production needs a durable,
-      transactional store (SQLite on one machine, PostgreSQL across machines).
-- [ ] Every Stellar operation that can move the token is counted in the budget
-      (payments and escrow locks are; path payments, account merge, clawback
-      need the same treatment or a reasoned exclusion — with a real captured
-      Horizon fixture each way).
-- [ ] Buying the same thing twice by accident cannot pay twice (idempotency keys).
+- [x] Reservations survive a restart (P0.1: durable SQLite store, single-writer;
+      multi-instance PostgreSQL is a later scale-out concern, not today's shape).
+- [x] Every Stellar operation that can move the token is counted in the budget:
+      payments, escrow locks, path payments (by what was GIVEN, `source_amount`),
+      clawback; account merge is a reasoned exclusion for tokens (the protocol
+      cannot merge a non-zero trustline balance) and a fail-closed refusal for a
+      native budget — each pinned by a real captured Horizon fixture (P0.3,
+      `stellar/cap_*.json`, parsed verbatim by spend-account-check round 6).
+- [x] Buying the same thing twice by accident cannot pay twice (P0.1 idempotency
+      keys; replay returns the original, a changed payload refuses).
 - [x] A malformed policy file stops the service at boot instead of becoming a
       looser limit (round 5).
 - [ ] The budget's meaning is WRITTEN DOWN once: does an escrow refund restore

@@ -1,0 +1,32 @@
+{
+ "_links": {
+  "self": {
+   "href": "https://horizon-testnet.stellar.org/operations/26260984825917441"
+  },
+  "transaction": {
+   "href": "https://horizon-testnet.stellar.org/transactions/f36603a4337ff92ff54f8ba828bba838351fcb21b8b52d008b90dc192fe85e7d"
+  },
+  "effects": {
+   "href": "https://horizon-testnet.stellar.org/operations/26260984825917441/effects"
+  },
+  "succeeds": {
+   "href": "https://horizon-testnet.stellar.org/effects?order=desc&cursor=26260984825917441"
+  },
+  "precedes": {
+   "href": "https://horizon-testnet.stellar.org/effects?order=asc&cursor=26260984825917441"
+  }
+ },
+ "id": "26260984825917441",
+ "paging_token": "26260984825917441",
+ "transaction_successful": true,
+ "source_account": "GC6LS5VKH2HSB34O3KTXOVDIAO36X6TZ57G4UGYL4YWIRWCJCFS67YLL",
+ "type": "clawback",
+ "type_i": 19,
+ "created_at": "2026-12-06T22:17:39Z",
+ "transaction_hash": "f36603a4337ff92ff54f8ba828bba838351fcb21b8b52d008b90dc192fe85e7d",
+ "asset_type": "credit_alphanum12",
+ "asset_code": "CKM8X",
+ "asset_issuer": "GC6LS5VKH2HSB34O3KTXOVDIAO36X6TZ57G4UGYL4YWIRWCJCFS67YLL",
+ "from": "GBAIFOUQWRMXHLRWNWFCWU4EZ6AFEJM7SZMZPZ25P2PTXKHTGL3Q22RC",
+ "amount": "12.3456789"
+}

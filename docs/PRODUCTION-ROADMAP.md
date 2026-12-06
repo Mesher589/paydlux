@@ -82,17 +82,35 @@ polling works after reboot, path substitution still refused) — both in CI._
 
 **Acceptance:** Concurrent and delayed approvals cannot exceed the configured budget, including escrow locks.
 
-### P0.3 Complete Stellar accounting
+### P0.3 Complete Stellar accounting — COMPLETE 2026-12-07
 
-- [ ] Inventory every supported operation that can reduce funds or create a lock.
-- [ ] Use captured Horizon responses for every operation schema.
-- [ ] Include the actual funding account(s), including escrow funder.
-- [ ] Handle pagination, ledger boundaries, rate limits and incomplete history explicitly.
-- [ ] Treat incomplete or unavailable history as a refusal to buy, not zero spend.
-- [ ] Define fees, refunds, external transfers and escrow claim/refund accounting.
-- [ ] Reconcile internal records against confirmed ledger operations.
+- [x] Operation inventory that can reduce funds or create a lock: payment,
+  path_payment_strict_send/receive (GIVEN = `source_amount`), clawback,
+  create_claimable_balance (lock), account_merge.
+- [x] Captured Horizon schemas: `stellar/cap_path_payment.json`,
+  `cap_path_payment_receive.json`, `cap_account_merge.json` (mainnet, read-only)
+  and `cap_clawback_testnet.json` (a clawback we caused on testnet and read
+  back). Tests parse these files VERBATIM — invented field names now contribute
+  ZERO, so the fixture can no longer lie (spend-account-check round 6).
+- [x] The funding account is the one counted (vault address flows through).
+- [x] Pagination back to UTC midnight, fail-closed on any Horizon error;
+  incomplete history = refusal to buy, never zero.
+- [x] Escrow create = lock (counted while live), claim = money arriving
+  (not subtracted: a refund of a counted lock stays counted), refund →
+  clawback counts as spend (conservative, matches the ledger's view of the
+  balance); fee stroops are outside the token budget (they never touch the
+  token being metered).
+- [x] account_merge: a token balance cannot be merged (protocol), so it
+  contributes zero; a merge inside a NATIVE (XLM) budget is an uncountable
+  sweep → the budget REFUSES to answer (fail closed).
+- [x] Reconciliation engine `reconcileStore()`: SUBMITTED/UNKNOWN rows with a
+  tx hash are resolved ONLY by the ledger; absence (404/error) changes nothing
+  — holds never release on silence. Runs at MCP boot + hourly; proof also
+  releases the durable hold (`releaseForPayment`).
 
-**Acceptance:** A fixture suite from real Horizon responses and read-only mainnet reconciliation agree on the same spend total.
+**Acceptance met:** fixture suite from real Horizon captures + live read-only
+Horizon (the clawback tx is immutable testnet history) agree on the same
+spend totals in spend-account-check and payment-store-check (16).
 
 ### P0.4 Strict policy validation
 

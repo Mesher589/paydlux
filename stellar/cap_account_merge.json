@@ -1,0 +1,29 @@
+{
+ "_links": {
+  "self": {
+   "href": "https://horizon.stellar.org/operations/282873452423024641"
+  },
+  "transaction": {
+   "href": "https://horizon.stellar.org/transactions/f2f7d0c05024593a59bc53baa82810416155131897e9885cf5279ec95f834098"
+  },
+  "effects": {
+   "href": "https://horizon.stellar.org/operations/282873452423024641/effects"
+  },
+  "succeeds": {
+   "href": "https://horizon.stellar.org/effects?order=desc&cursor=282873452423024641"
+  },
+  "precedes": {
+   "href": "https://horizon.stellar.org/effects?order=asc&cursor=282873452423024641"
+  }
+ },
+ "id": "282873452423024641",
+ "paging_token": "282873452423024641",
+ "transaction_successful": true,
+ "source_account": "GDBZJIA4P7K6JWM52RFVFPHQN6YPTHURPPT7LK5AIDPADVEMQ5PAGV2J",
+ "type": "account_merge",
+ "type_i": 8,
+ "created_at": "2026-12-06T22:09:45Z",
+ "transaction_hash": "f2f7d0c05024593a59bc53baa82810416155131897e9885cf5279ec95f834098",
+ "account": "GDBZJIA4P7K6JWM52RFVFPHQN6YPTHURPPT7LK5AIDPADVEMQ5PAGV2J",
+ "into": "GAVNQYX4KL5W5URJ3TAVOK7CNZY2NCALRRAW2FAEJ3YIUEBFVMRHG5EK"
+}

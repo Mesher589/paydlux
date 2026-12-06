@@ -1,0 +1,46 @@
+{
+ "_links": {
+  "self": {
+   "href": "https://horizon.stellar.org/operations/282873448128208897"
+  },
+  "transaction": {
+   "href": "https://horizon.stellar.org/transactions/ef608878481f7d87dc06c5fa5200bf236e74632ca2c5593f8dae13b6c49761de"
+  },
+  "effects": {
+   "href": "https://horizon.stellar.org/operations/282873448128208897/effects"
+  },
+  "succeeds": {
+   "href": "https://horizon.stellar.org/effects?order=desc&cursor=282873448128208897"
+  },
+  "precedes": {
+   "href": "https://horizon.stellar.org/effects?order=asc&cursor=282873448128208897"
+  }
+ },
+ "id": "282873448128208897",
+ "paging_token": "282873448128208897",
+ "transaction_successful": true,
+ "source_account": "GBIMOIQC7XNGBKE4FRW4ZJ53QNLJYLQVYSD73JNJUK2VP72IXPUWW5ZX",
+ "type": "path_payment_strict_receive",
+ "type_i": 2,
+ "created_at": "2026-12-06T22:09:40Z",
+ "transaction_hash": "ef608878481f7d87dc06c5fa5200bf236e74632ca2c5593f8dae13b6c49761de",
+ "asset_type": "native",
+ "from": "GBIMOIQC7XNGBKE4FRW4ZJ53QNLJYLQVYSD73JNJUK2VP72IXPUWW5ZX",
+ "to": "GBIMOIQC7XNGBKE4FRW4ZJ53QNLJYLQVYSD73JNJUK2VP72IXPUWW5ZX",
+ "amount": "0.9590990",
+ "path": [
+  {
+   "asset_type": "credit_alphanum4",
+   "asset_code": "BASH",
+   "asset_issuer": "GBQ42A3K32ZFOKGB3JJCDXJW7LNAS3GEPQM7J43KYCR7OKVIUON7D65N"
+  },
+  {
+   "asset_type": "credit_alphanum4",
+   "asset_code": "VELO",
+   "asset_issuer": "GDM4RQUQQUVSKQA7S6EM7XBZP3FCGH4Q7CL6TABQ7B2BEJ5ERARM2M5M"
+  }
+ ],
+ "source_amount": "0.9584107",
+ "source_max": "0.9590990",
+ "source_asset_type": "native"
+}

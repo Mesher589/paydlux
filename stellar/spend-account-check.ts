@@ -17,6 +17,7 @@
 // Run:  npx tsx stellar/spend-account-check.ts
 import { Asset, Keypair } from "@stellar/stellar-sdk";
 import { spentTodayFor, keepReservation } from "./mcp.ts";
+import { readFileSync } from "node:fs";
 import { PolicyEngine, ReservationBook } from "./policy.ts";
 
 let fails = 0;
@@ -245,6 +246,59 @@ const main = async () => {
       new PolicyEngine({ maxPerPayment: 5, dailyBudget: 10, defaultPrice: "1", savedByOwner: true, escrow: { maxAmount: 2.5, minReleaseSeconds: 60, maxReleaseSeconds: 604800 }, payeeCategory: { [SELLER]: "infra" }, categories: { infra: { dailyBudget: 4 } } } as any);
     } catch (e) { fine = false; err = (e as Error).message; }
     ok("a real vault policy (defaultPrice, escrow, categories) still boots", fine, err);
+  }
+
+  console.log("\nround 6 (P0.3): path payments, clawbacks, merges, reconciliation — all from captured records\n");
+
+  // (12) path payments leaving this account are spends. What we GAVE is
+  //     source_amount/source_asset_*; `amount`/`asset` describe what the
+  //     DESTINATION received — a different asset — and counting those is the
+  //     fictional version of this test. Captures: stellar/cap_path_payment*.json.
+  {
+    const CAP_PP = { ...JSON.parse(readFileSync(new URL("./cap_path_payment.json", import.meta.url), "utf8")), created_at: nowIso() };
+    const addr = CAP_PP.from;
+    const yXLM = new Asset("yXLM", "GARDNV3Q7YGT4AKSDF25LT32YSCCW4EV22Y2TV3I2PU2MMXJTEDL5T55");
+    const { total } = await spentTodayFor("testnet", addr, yXLM, { fetchFn: fakeHorizon({ payments: { [addr]: [CAP_PP] } }) });
+    ok("verbatim path_payment_strict_send counts SOURCE amount given, not destination received",
+      Math.abs(total - Number(CAP_PP.source_amount)) < 1e-9 && Math.abs(total - Number(CAP_PP.amount)) > 1e-9, `total=${total} gave=${CAP_PP.source_amount} got=${CAP_PP.amount}`);
+    const CAP_PPR = { ...JSON.parse(readFileSync(new URL("./cap_path_payment_receive.json", import.meta.url), "utf8")), created_at: nowIso() };
+    const { total: t2 } = await spentTodayFor("testnet", CAP_PPR.from, native, { fetchFn: fakeHorizon({ payments: { [CAP_PPR.from]: [CAP_PPR] } }) });
+    ok("strict_receive with native source counts source_amount", Math.abs(t2 - Number(CAP_PPR.source_amount)) < 1e-9, `total=${t2}`);
+    const { total: t3 } = await spentTodayFor("testnet", CAP_PPR.to, new Asset("ZZZ", CAP_PPR.asset_issuer ?? SELLER), { fetchFn: fakeHorizon({ payments: { [CAP_PPR.to]: [{ ...CAP_PPR, from: "G".padEnd(56, "A"), created_at: nowIso() }] } }) });
+    ok("a path payment whose from is NOT us is not our spend", t3 === 0, `total=${t3}`);
+    const FIC = { type: "path_payment", from: addr, to: SELLER, amount: "999.00", created_at: nowIso(), paging_token: "x" }; // invented type name
+    const { total: t4 } = await spentTodayFor("testnet", addr, yXLM, { fetchFn: fakeHorizon({ payments: { [addr]: [FIC] } }) });
+    ok("fictional 'path_payment' (no _strict_send/receive) contributes ZERO", t4 === 0, `total=${t4}`);
+  }
+
+  // (13) clawback: the issuer took it back — the token still left our balance,
+  //      so it counts (conservative). Real capture: stellar/cap_clawback_testnet.json
+  //      (a clawback we caused on testnet and read back from Horizon verbatim).
+  {
+    const CAP_CB = JSON.parse(readFileSync(new URL("./cap_clawback_testnet.json", import.meta.url), "utf8"));
+    const holder = CAP_CB.from;
+    const CK = new Asset("CKM8X", CAP_CB.asset_issuer);
+    const { total } = await spentTodayFor("testnet", holder, CK, { fetchFn: fakeHorizon({ operations: { [holder]: [{ ...CAP_CB, created_at: nowIso() }] } }), includeEscrowCreates: true });
+    ok("verbatim testnet clawback counts as spend", Math.abs(total - 12.3456789) < 1e-9, `total=${total}`);
+    const { total: other } = await spentTodayFor("testnet", CAP_CB.asset_issuer, CK, { fetchFn: fakeHorizon({ operations: { [CAP_CB.asset_issuer]: [{ ...CAP_CB, created_at: nowIso() }] } }), includeEscrowCreates: true });
+    ok("a clawback taken from SOMEONE ELSE is not our spend", other === 0, `total=${other}`);
+    const FIC = { type: "claw_back", from: holder, amount: "99", asset_type: "credit_alphanum12", asset_code: "CKM8X", asset_issuer: CAP_CB.asset_issuer, created_at: nowIso(), paging_token: "x" };
+    const { total: z } = await spentTodayFor("testnet", holder, CK, { fetchFn: fakeHorizon({ operations: { [holder]: [FIC] } }), includeEscrowCreates: true });
+    ok("fictional 'claw_back' contributes ZERO", z === 0, `total=${z}`);
+  }
+
+  // (14) account_merge: protocol forbids merging a non-zero trustline balance,
+  //      so a TOKEN budget is not mergeable — zero, pinned. A NATIVE budget is
+  //      different: the merge sweeps every stroop and the record carries no
+  //      amount — unverifiable native spend must REFUSE the budget answer.
+  {
+    const CAP_AM = JSON.parse(readFileSync(new URL("./cap_account_merge.json", import.meta.url), "utf8"));
+    const tok = new Asset("TKN", CAP_AM.into);
+    const { total } = await spentTodayFor("testnet", CAP_AM.source_account, tok, { fetchFn: fakeHorizon({ operations: { [CAP_AM.source_account]: [{ ...CAP_AM, created_at: nowIso() }] } }), includeEscrowCreates: true });
+    ok("captured account_merge contributes zero to a token budget (protocol cannot merge token balances)", total === 0, `total=${total}`);
+    let msg = "";
+    try { await spentTodayFor("testnet", CAP_AM.source_account, native, { fetchFn: fakeHorizon({ operations: { [CAP_AM.source_account]: [{ ...CAP_AM, created_at: nowIso() }] } }), includeEscrowCreates: true }); } catch (e) { msg = (e as Error).message; }
+    ok("a NATIVE budget REFUSES to answer across a merge (unverifiable sweep, fail closed)", /fail closed/.test(msg), msg || "answered anyway");
   }
 
   console.log(fails ? `\n${fails} FAILURES` : "\nall good");

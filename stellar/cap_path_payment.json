@@ -1,0 +1,55 @@
+{
+ "_links": {
+  "self": {
+   "href": "https://horizon.stellar.org/operations/282873426653831169"
+  },
+  "transaction": {
+   "href": "https://horizon.stellar.org/transactions/615075433e57cb016e6722f7160f1d2c6c287ad512f44458c47f0d57614ee1d7"
+  },
+  "effects": {
+   "href": "https://horizon.stellar.org/operations/282873426653831169/effects"
+  },
+  "succeeds": {
+   "href": "https://horizon.stellar.org/effects?order=desc&cursor=282873426653831169"
+  },
+  "precedes": {
+   "href": "https://horizon.stellar.org/effects?order=asc&cursor=282873426653831169"
+  }
+ },
+ "id": "282873426653831169",
+ "paging_token": "282873426653831169",
+ "transaction_successful": true,
+ "source_account": "GD77RS525TLPXBSFTZSHDEVDSCDO3NQBTATLRJQVHBOTKUC2PMGPTQEF",
+ "type": "path_payment_strict_send",
+ "type_i": 13,
+ "created_at": "2026-12-06T22:09:15Z",
+ "transaction_hash": "615075433e57cb016e6722f7160f1d2c6c287ad512f44458c47f0d57614ee1d7",
+ "asset_type": "credit_alphanum4",
+ "asset_code": "yXLM",
+ "asset_issuer": "GARDNV3Q7YGT4AKSDF25LT32YSCCW4EV22Y2TV3I2PU2MMXJTEDL5T55",
+ "from": "GD77RS525TLPXBSFTZSHDEVDSCDO3NQBTATLRJQVHBOTKUC2PMGPTQEF",
+ "to": "GD77RS525TLPXBSFTZSHDEVDSCDO3NQBTATLRJQVHBOTKUC2PMGPTQEF",
+ "amount": "0.1001178",
+ "path": [
+  {
+   "asset_type": "credit_alphanum4",
+   "asset_code": "yETH",
+   "asset_issuer": "GDYQNEF2UWTK4L6HITMT53MZ6F5QWO3Q4UVE6SCGC4OMEQIZQQDERQFD"
+  },
+  {
+   "asset_type": "credit_alphanum12",
+   "asset_code": "yUSDC",
+   "asset_issuer": "GDGTVWSM4MGS4T7Z6W4RPWOCHE2I6RDFCIFZGS3DOA63LWQTRNZNTTFF"
+  },
+  {
+   "asset_type": "credit_alphanum4",
+   "asset_code": "USDC",
+   "asset_issuer": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"
+  }
+ ],
+ "source_amount": "0.1000628",
+ "destination_min": "0.1000628",
+ "source_asset_type": "credit_alphanum4",
+ "source_asset_code": "yXLM",
+ "source_asset_issuer": "GARDNV3Q7YGT4AKSDF25LT32YSCCW4EV22Y2TV3I2PU2MMXJTEDL5T55"
+}
