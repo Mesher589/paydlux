@@ -85,3 +85,29 @@ first, 90 days or fix-merge, whichever earlier. Public credit welcome.
   `0.1.34` with adversarial suites (roadmap P0.7; release notes in
   `docs/RELEASES.md`). Not accepted as closed by this repo alone: an
   independent re-test of those suites remains exactly as mandatory as before.
+
+## Commissioning paths (researched 2026-12-07)
+
+**Path A — Soroban Security Audit Bank (SDF-funded).** SDF funds audits for
+SCF-awarded projects that are at testnet or mainnet stage: a readiness
+review with threat modeling (<4 weeks), then scheduling with a
+pre-approved firm, cost split between SDF and the project. Pre-approved
+firms: Certora, Code4rena, ChainSecurity, Halborn, Oak Security, OtterSec,
+Runtime Verification, Spearbit/Cantina, Veridise, Zellic.
+Caveat we must surface honestly in the intake: paydlux has NO Soroban
+contract — the money logic is classic Stellar (threshold multisig,
+claimable balances) plus client code. Eligibility for a program scoped to
+"smart contract projects" is an open question; the answer comes from the
+intake, not from us. Entry point: certora.com/ecosystem/stellar (eligibility +
+office hours).
+
+**Path B — direct commission.** Same shortlist, paid directly. For a scope
+this size (one TS package + one iOS app + one gateway, no contracts) a
+2-4 week engagement with a smaller firm (Oak Security, Zellic, or an
+independent Stellar-native reviewer) is the realistic shape. Invoice can be
+paid through paydlux itself at the 0.08 XLM/check rate scaled to the work —
+dogfooding the product on the review of the product.
+
+**The blocker is not money or scope. It is the 16 Nov SCF verdict email**
+("Congratulations..." — full body unread on the free mail API). If that is
+the Build Award, Path A is live and worth asking about first.
