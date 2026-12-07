@@ -16,6 +16,20 @@ back.
 3. Start; confirm the boot output shows `vault <addr> verified on-chain` and
    the recovered-parked count you expect.
 
+## @paydlux/agent 0.1.33 — P1 release (2026-12-07)
+
+- P1.1: https becomes the payment floor; the only opt-out is explicit `allowPrivate`.
+- P1.2: approval links become revocable capabilities — `paydlux caps issue|list|revoke`;
+  digests-only 0600 registry (the desk verifies, never mints); revocation lands on the
+  desk's next request, restart-free; expiry at check time; an unreadable registry
+  refuses everything and raises ALERT. The pre-existing static portalKey auto-migrates
+  as capability `legacy` on next `sell` — links in the wild keep working until revoked.
+- P1.3: redacted audit lines, emergency-stop file (gates attempt AND signing),
+  reconciliation/aged-park ALERTs, backup/restore proof, docs/DEPLOYMENT.md.
+- P1.4: CI mirrors the claim (every deterministic suite + supply-chain gates + packed
+  rollback artifact per run); engines honestly `>=22.5.0` (node:sqlite); advisories cleared.
+- Nothing removed. Rollback: previous version + pre-upgrade state DB (RELEASES recipe).
+
 ## @paydlux/agent 0.1.32 — P0 production hardening
 
 - P0.1 durable payment store (SQLite, WAL, 0600, single-writer heartbeat

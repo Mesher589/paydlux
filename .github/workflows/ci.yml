@@ -25,6 +25,8 @@ jobs:
       - run: npm run typecheck
       - name: build (the published dist must compile — P1.4)
         run: npm run build
+      - name: dist smoke — plain node runs it; help-dispatch truth (0.1.19 lesson)
+        run: npx tsx stellar/dist-check.ts
       - name: forge test (EVM prototype — kept honest while unshipped)
         run: cd contracts && forge test
       - name: SSRF guard + https-floor corpus (PDX-02, P1.1)
