@@ -298,6 +298,33 @@ export function reviewSellerEscrowTerms(
 }
 
 /**
+ * Congestion makes a hardcoded 100-nap fee a deterministic rejection
+ * (tx_insufficient_fee) — the ledger simply asks for more. Build at the
+ * CURRENT base fee, and on that exact verdict, rebuild: only the fee may
+ * differ between attempts; operations, memo and claimants are identical.
+ * Any other verdict surfaces untouched — we never retry around meaning.
+ */
+async function submitFeeGuarded(
+  h: Horizon.Server,
+  build: (fee: string) => Promise<Transaction> | Transaction,
+): Promise<any> {
+  for (let attempt = 1; ; attempt++) {
+    const base = await h.fetchBaseFee().catch(() => 100);
+    const tx = await build(String(Math.max(Number(base) || 100, 100)));
+    try {
+      return await h.submitTransaction(tx);
+    } catch (e: any) {
+      const tc = e?.response?.data?.extras?.result_codes?.transaction ?? "";
+      if (tc === "tx_insufficient_fee" && attempt < 4) {
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+/**
  * Lock an escrow. Needs the BUYER's key: the money leaves the buyer's account,
  * so only the buyer can put it in escrow. The seller never gets a signature on
  * this transaction — that is the point.
@@ -308,27 +335,31 @@ export async function createEscrow(
   buyerKey: Keypair,
 ): Promise<{ escrow: Escrow; txHash: string }> {
   if (!terms.buyer) throw new Error("creating an escrow needs terms.buyer — the money leaves that account");
+  if (!terms.asset || !terms.amount) throw new Error("creating an escrow needs terms.asset and terms.amount");
   if (buyerKey.publicKey() !== terms.buyer) throw new Error("the signing key is not the escrow buyer");
+  const { asset: eAsset, amount: eAmount, buyer: eBuyer } = terms;
   const h = new Horizon.Server(horizonUrl(network));
-  const acc = await h.loadAccount(terms.buyer);
   const releaseAt = Math.floor(terms.releaseAt);
-  const tx = new TransactionBuilder(acc, { fee: "100", networkPassphrase: passphrase(network) })
-    .addOperation(Operation.createClaimableBalance({
-      asset: terms.asset,
-      amount: terms.amount,
-      // Order matters for readability only; the predicates are what enforce the deal.
-      claimants: [
-        new Claimant(terms.vault, Claimant.predicateNot(Claimant.predicateBeforeAbsoluteTime(String(releaseAt)))),
-        new Claimant(terms.buyer, Claimant.predicateBeforeAbsoluteTime(String(releaseAt))),
-      ],
-    }))
-    // The memo is the order id. Without it the escrow cannot be matched to an
-    // order, and verifyEscrow() will refuse it.
-    .addMemo(Memo.text(terms.orderId))
-    .setTimeout(300)
-    .build();
-  tx.sign(buyerKey);
-  const res = await h.submitTransaction(tx);
+  const res = await submitFeeGuarded(h, async (fee) => {
+    const acc = await h.loadAccount(eBuyer);
+    const tx = new TransactionBuilder(acc, { fee, networkPassphrase: passphrase(network) })
+      .addOperation(Operation.createClaimableBalance({
+        asset: eAsset,
+        amount: eAmount,
+        // Order matters for readability only; the predicates are what enforce the deal.
+        claimants: [
+          new Claimant(terms.vault, Claimant.predicateNot(Claimant.predicateBeforeAbsoluteTime(String(releaseAt)))),
+          new Claimant(eBuyer, Claimant.predicateBeforeAbsoluteTime(String(releaseAt))),
+        ],
+      }))
+      // The memo is the order id. Without it the escrow cannot be matched to an
+      // order, and verifyEscrow() will refuse it.
+      .addMemo(Memo.text(terms.orderId))
+      .setTimeout(300)
+      .build();
+    tx.sign(buyerKey);
+    return tx;
+  });
   const balanceId = getClaimableBalanceIdFromResult(
     xdr.TransactionResult.fromXdr(res.result_xdr, "base64"), 0);
   const escrow = await readEscrow(network, balanceId);
@@ -358,14 +389,16 @@ export async function claimEscrow(
   if (now < e.releaseAt) throw new Error(`release timer has not passed (${e.releaseAt - now}s to go)`);
 
   const h = new Horizon.Server(horizonUrl(network));
-  const acc = await h.loadAccount(vaultAddress);
-  const tx = new TransactionBuilder(acc, { fee: "100", networkPassphrase: passphrase(network) })
-    .addOperation(Operation.claimClaimableBalance({ balanceId }))
-    .setTimeout(120)
-    .build();
-  tx.sign(keys.agent);
-  tx.sign(keys.approver);
-  const res = await h.submitTransaction(tx);
+  const res = await submitFeeGuarded(h, async (fee) => {
+    const acc = await h.loadAccount(vaultAddress);
+    const tx = new TransactionBuilder(acc, { fee, networkPassphrase: passphrase(network) })
+      .addOperation(Operation.claimClaimableBalance({ balanceId }))
+      .setTimeout(120)
+      .build();
+    tx.sign(keys.agent);
+    tx.sign(keys.approver);
+    return tx;
+  });
   return { txHash: res.hash, claimedAt: now };
 }
 
@@ -436,13 +469,15 @@ export async function refundEscrow(
   if (now >= e.releaseAt) throw new Error("the refund window has closed");
 
   const h = new Horizon.Server(horizonUrl(network));
-  const acc = await h.loadAccount(buyerKey.publicKey());
-  const tx = new TransactionBuilder(acc, { fee: "100", networkPassphrase: passphrase(network) })
-    .addOperation(Operation.claimClaimableBalance({ balanceId }))
-    .setTimeout(120)
-    .build();
-  tx.sign(buyerKey);
-  const res = await h.submitTransaction(tx);
+  const res = await submitFeeGuarded(h, async (fee) => {
+    const acc = await h.loadAccount(buyerKey.publicKey());
+    const tx = new TransactionBuilder(acc, { fee, networkPassphrase: passphrase(network) })
+      .addOperation(Operation.claimClaimableBalance({ balanceId }))
+      .setTimeout(120)
+      .build();
+    tx.sign(buyerKey);
+    return tx;
+  });
   return { txHash: res.hash };
 }
 

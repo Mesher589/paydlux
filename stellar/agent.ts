@@ -279,12 +279,12 @@ export class PaydluxAgent {
         const st = e?.response?.status;
         const transient = (typeof st === "number" && (st === 429 || st >= 500))
           || /timeout|timed out|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang/i.test(String(e?.message ?? e));
-        if (!transient || attempt >= 4) throw e;
+        if (!transient || attempt >= 5) throw e;
         try {
           const seen: any = await h.transactions().transaction(hash).call();
           if (seen) return { hash, ...seen } as any;
         } catch { /* not on the ledger — safe to retry the exact envelope */ }
-        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        await new Promise((r) => setTimeout(r, 2000 * 2 ** (attempt - 1)));
       }
     }
   }

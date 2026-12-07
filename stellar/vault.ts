@@ -666,7 +666,10 @@ async function sub(h: Horizon.Server, _pass: string, tx: Transaction, ...signers
         const seen = await applied();
         if (seen === true) return { hash } as any; // applied — the ledger says so
         if (seen === false) throw new StellarTxError(`transaction applied but FAILED on ledger: ${detail}`, e);
-        if (attempt < 4) { await new Promise((r) => setTimeout(r, 1500 * attempt)); continue; }
+        // ~30s total backoff: long enough to outlast a horizon gateway storm,
+        // short enough that a genuinely-down network still fails in one human
+        // breath. Exponential: 2s, 4s, 8s, 16s.
+        if (attempt < 5) { await new Promise((r) => setTimeout(r, 2000 * 2 ** (attempt - 1))); continue; }
       }
       throw new StellarTxError(detail, e);
     }
