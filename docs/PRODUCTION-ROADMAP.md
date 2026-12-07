@@ -62,7 +62,10 @@ polling works after reboot, path substitution still refused) — both in CI._
 - [x] Persist reservations and approval decisions.
 - [x] Recover pending and `UNKNOWN` payments on startup.
 - [x] Refuse duplicate idempotency keys with conflicting request payloads.
-- [ ] Reconcile before retrying an ambiguous transaction submission.
+- [x] Reconcile before retrying an ambiguous transaction submission.
+  (0.1.34: `sub()`/`submitEnvelope` probe our own tx hash on the ledger
+  before any resubmit — applied=settled, applied-failed=honest error,
+  unseen=one clean retry. A gateway timeout is never a verdict.)
       (`UNKNOWN` is modelled as non-terminal and holds its reservation; the
       reconciliation engine that fills it in is scheduled work, P1.3.)
 - [x] Add crash/restart tests at every transition. (clean close, SIGKILL,
