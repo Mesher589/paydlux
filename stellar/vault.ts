@@ -634,18 +634,42 @@ async function tb(h: Horizon.Server, pub: string, afterSeq: bigint | undefined, 
 
 async function sub(h: Horizon.Server, _pass: string, tx: Transaction, ...signers: Keypair[]) {
   if (signers.length) tx.sign(...signers);
-  try {
-    return await h.submitTransaction(tx);
-  } catch (e: any) {
-    // stellar-sdk throws BadResponse with the result codes attached; older
-    // shapes put them under response.data.extras. Try both, then the xdr.
-    let codes: string[] | undefined;
-    try { codes = e?.resultResultCodes?.()?.results; } catch { /* shape differs */ }
-    codes ??= e?.response?.data?.extras?.result_codes?.results;
-    const resultXdr = e?.response?.data?.extras?.result_xdr;
-    const named = resultXdr ? txResultName(resultXdr) : undefined;
-    const detail = codes?.join(",") || named || resultXdr || e?.message || String(e);
-    throw new StellarTxError(detail, e);
+  const rawHash: any = tx.hash();
+  const hash: string = typeof rawHash === "string" ? rawHash : Buffer.from(rawHash).toString("hex");
+  // A gateway timeout (502/503/504, 429, network drop) is not a verdict — the
+  // transaction may or may not have reached the ledger. Retry, but NEVER
+  // blindly: ask the ledger for our own hash first, so a submitted-but-timed-
+  // out transaction can never be double-applied or silently lost.
+  const transient = (e: any) => {
+    const st = e?.response?.status;
+    if (typeof st === "number") return st === 429 || st >= 500;
+    return /timeout|timed out|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang/i.test(String(e?.message ?? e));
+  };
+  const applied = async () => {
+    try {
+      const seen: any = await h.transactions().transaction(hash).call();
+      return seen ? !!seen.successful : null;
+    } catch { return null; }
+  };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await h.submitTransaction(tx);
+    } catch (e: any) {
+      let codes: string[] | undefined;
+      try { codes = e?.resultResultCodes?.()?.results; } catch { /* shape differs */ }
+      codes ??= e?.response?.data?.extras?.result_codes?.results;
+      const resultXdr = e?.response?.data?.extras?.result_xdr;
+      const named = resultXdr ? txResultName(resultXdr) : undefined;
+      const detail = codes?.join(",") || named || resultXdr || e?.message || String(e);
+      const dup = /tx_dup|txDUP|duplicate/i.test(String(detail));
+      if (transient(e) || dup) {
+        const seen = await applied();
+        if (seen === true) return { hash } as any; // applied — the ledger says so
+        if (seen === false) throw new StellarTxError(`transaction applied but FAILED on ledger: ${detail}`, e);
+        if (attempt < 4) { await new Promise((r) => setTimeout(r, 1500 * attempt)); continue; }
+      }
+      throw new StellarTxError(detail, e);
+    }
   }
 }
 

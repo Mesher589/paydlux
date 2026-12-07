@@ -267,7 +267,26 @@ export class PaydluxAgent {
     tx.sign(this.key);
     const h = new Horizon.Server(this.cfg.network === "public"
       ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org");
-    return h.submitTransaction(tx);
+    // A 504 here is not a verdict — our money may already be in flight. Ask
+    // the ledger for this transaction's hash before retrying; if it applied,
+    // report it, whatever the gateway said at the time.
+    const rawHash: any = tx.hash();
+    const hash: string = typeof rawHash === "string" ? rawHash : Buffer.from(rawHash).toString("hex");
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await h.submitTransaction(tx);
+      } catch (e: any) {
+        const st = e?.response?.status;
+        const transient = (typeof st === "number" && (st === 429 || st >= 500))
+          || /timeout|timed out|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang/i.test(String(e?.message ?? e));
+        if (!transient || attempt >= 4) throw e;
+        try {
+          const seen: any = await h.transactions().transaction(hash).call();
+          if (seen) return { hash, ...seen } as any;
+        } catch { /* not on the ledger — safe to retry the exact envelope */ }
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+      }
+    }
   }
 
   /**
