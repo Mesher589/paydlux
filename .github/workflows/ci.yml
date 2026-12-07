@@ -1,10 +1,12 @@
 name: ci
 # What CI ran: nothing, until December 2026 — the ChatGPT repo audit counted
 # that as a finding (correctly: a suite nobody runs is documentation, not a
-# gate). This workflow covers typecheck, the Solidity suite, and the offline
-# security suites. Suites that need a funded testnet vault or hit live
-# Horizon stay manual (`npm run test:phone`, `:escrow`, `:mcp`) — testnet
-# faucets do not belong in CI.
+# gate). P1.4 widened the gate to the full deterministic offline corpus:
+# typecheck, build, the Solidity suite, every offline security suite, a
+# dependency-posture job, and a clean install-and-smoke of the EXACT packed
+# npm artifact. Suites that need live endpoints beyond the per-run testnet
+# fixture stay manual (`npm run test:phone`, `:escrow`, mainnet-loop-check)
+# — testnet faucets and live-site assumptions do not belong in CI.
 on:
   push:
   pull_request:
@@ -21,20 +23,40 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - name: build (the published dist must compile — P1.4)
+        run: npm run build
       - name: forge test (EVM prototype — kept honest while unshipped)
         run: cd contracts && forge test
-      - name: SSRF guard (PDX-02)
+      - name: SSRF guard + https-floor corpus (PDX-02, P1.1)
         run: npx tsx stellar/net-guard-check.ts
       - name: buyer-side escrow review (PDX-01)
         run: npx tsx stellar/escrow-policy-check.ts
       - name: endpoint probe (check.paydlux core)
         run: npx tsx stellar/endpoint-probe-check.ts
-      - name: policy engine
+      - name: policy engine + seeded fuzz corpus (P0.4)
         run: npx tsx stellar/policy-check.ts
       - name: daily-budget accounting + reservations (PDX-11/12)
         run: npx tsx stellar/spend-account-check.ts
       - name: escrow gateway end-to-end (testnet, friendbot-funded)
         run: npx tsx stellar/escrow-gateway-check.ts
+      - name: payment store durability + idempotency (P0.1)
+        run: npx tsx stellar/payment-store-check.ts
+      - name: vault-shape auditor — the boot gate's rules (P0.5)
+        run: npx tsx stellar/vault-shape-check.ts
+      - name: 'key-file law: 0600, O_NOFOLLOW, atomic writes (P0.5)'
+        run: npx tsx stellar/keyfile-check.ts
+      - name: redacted audit lines + emergency stop (P1.3)
+        run: npx tsx stellar/audit-check.ts
+      - name: backup/restore round trip of the money-memory (P1.3)
+        run: npx tsx stellar/store-backup-check.ts
+      - name: portal XSS hardening (P1.2)
+        run: npx tsx stellar/xss-check.ts
+      - name: XDR decoder (the phone's word must be the chain's word)
+        run: npx tsx phone-app/xdr-check.ts
+      - name: phone desk app + ledger split (display matches signing)
+        run: npx tsx phone-app/desk-app-check.ts && npx tsx stellar/desk-split-check.ts
+      - name: phone app + ui checks
+        run: npx tsx phone-app/app-check.ts && npx tsx phone-app/ui-check.ts
       - name: MCP server contract (fixture vault — tools, stance, key isolation)
         env:
           PAYDLUX_CHECK_VAULT: ${{ runner.temp }}/paydlux-ci-vault.json
@@ -52,8 +74,64 @@ jobs:
         run: npx tsx phone-app/divergence-check.ts
       - name: secret scan of the tree (nothing live may ever be committed)
         run: |
+          # Stellar seed shapes
           if grep -rEl 'S[A-Z2-7]{55}' --include='*.ts' --include='*.js' --include='*.json' --include='*.swift' \
               --exclude-dir=node_modules --exclude-dir=.git . \
               | grep -v -e '-check\.ts$' -e 'Check' -e 'fixture'; then
             echo "a Stellar secret seed pattern appeared in a non-test file"; exit 1
           fi
+          # PEM private key blocks (any format)
+          if grep -rEl 'BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY' --exclude-dir=node_modules --exclude-dir=.git .; then
+            echo "a PEM private key block is in the tree"; exit 1
+          fi
+          # common provider key shapes (sk-, ghp_, Slack tokens, xAI)
+          if grep -rEl 'sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{36}|xox[bap]-[A-Za-z0-9-]{10,}|xai-[A-Za-z0-9]{20,}' \
+              --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist .; then
+            echo "an API-key-shaped secret is in the tree"; exit 1
+          fi
+
+  supply-chain:
+    # P1.4 dependency posture: HIGH sev in the shipped tree blocks the
+    # branch; CRITICAL anywhere (incl. devTools) blocks. Below that, npm
+    # audit output is printed for eyes but a noisy low cannot freeze work —
+    # a gate that lies gets ignored, which is worse.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm audit --audit-level=critical
+
+  pack:
+    # P1.4: install and smoke-test the EXACT packed npm artifact the way a
+    # buyer would, in a clean environment. What ships is what gets tested.
+    # The uploaded tarball doubles as the P1.4 rollback artifact.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: pack the tarball
+        run: |
+          npm run build
+          npm pack --pack-destination /tmp/pack
+      - name: clean-install + bin + import smoke
+        run: |
+          TARBALL=$(ls /tmp/pack/*.tgz)
+          npm install -g "$TARBALL"
+          command -v paydlux
+          paydlux --help >/dev/null 2>&1 || paydlux --version >/dev/null || paydlux 2>&1 | grep -qi usage
+          node --input-type=module -e "const m = await import('@paydlux/agent'); if (!Object.keys(m).length) process.exit(1)"
+      - name: keep the tarball as the rollback artifact (90 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: paydlux-agent-tarball
+          path: /tmp/pack/*.tgz
+          retention-days: 90

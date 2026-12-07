@@ -186,6 +186,13 @@ export class PaymentStore {
   }
   findByIdem(key: string): PaymentRow | undefined { return this.db.prepare("SELECT * FROM payments WHERE idem_key=?").get(key) as any; }
   /** Rows a reconciliation engine must resolve: submitted/unknown with a hash. */
+  /** P1.3: parked (waiting on a human) payments older than the cutoff —
+   *  the stale-approval alert's query. */
+  agedParked(olderThanMs: number): PaymentRow[] {
+    return this.db.prepare(`SELECT * FROM payments WHERE state = 'AWAITING_APPROVAL' AND updated_at < ? ORDER BY updated_at`)
+      .all(Date.now() - olderThanMs) as unknown as PaymentRow[];
+  }
+
   unreconciled(): PaymentRow[] {
     return this.db.prepare(`SELECT * FROM payments WHERE state IN ('SUBMITTED','UNKNOWN') ORDER BY created_at`).all() as unknown as PaymentRow[];
   }

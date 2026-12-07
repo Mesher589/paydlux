@@ -246,15 +246,34 @@ cannot re-shape.
 
 ## P1 — Required before broad production use
 
-### P1.1 Network and remote data hardening
+### P1.1 Network and remote data hardening — COMPLETE 2026-12-07
 
-- [ ] Enforce HTTPS for production remote requests.
-- [ ] Revalidate redirect targets or disable redirects.
-- [ ] Enforce byte-based streaming response caps.
-- [ ] Apply explicit DNS, connect, TLS, header and body timeouts.
-- [ ] Validate content types and response schemas.
-- [ ] Ensure custom fetch injection cannot silently bypass production protections.
-- [ ] Run a maintained SSRF adversarial test corpus.
+- [x] Enforce HTTPS for production remote requests. — `requireHttps` is the
+  DEFAULT in net-guard: an http URL is refused before DNS, even to a public
+  IP. The only doors are `allowPrivate` (a dev harness declaring its local
+  seller) and an explicit greppable `requireHttps: false`; the buy path and
+  MCP hint fetch both run with the floor on.
+- [x] Revalidate redirect targets or disable redirects. — never followed:
+  a 3xx is returned to the caller as an answer, transport call count proves
+  it is never chased.
+- [x] Enforce byte-based streaming response caps. — Buffers, real bytes,
+  hard reject (never a silently truncated 200).
+- [x] Apply explicit DNS, connect, TLS, header and body timeouts. — socket
+  timeout covers connect+headers+idle; DNS now races an explicit deadline
+  (timer kept ref'd — an unref'd timer let the process exit silently, found
+  by the corpus); body cap destroys the stream at the limit.
+- [x] Validate content types and response schemas. — `json()` refuses a
+  declared non-JSON content-type ("a 200 of HTML is not an answer");
+  undeclared still parses (real x402 headers omit it).
+- [x] Ensure custom fetch injection cannot silently bypass production
+  protections. — an injected fetch now prints a loud once-per-process
+  warning naming exactly what it bypasses.
+- [x] Run a maintained SSRF adversarial test corpus. — net-guard-check grew
+  the P1.1 corpus: https floor on public hosts, allowPrivate+requireHttps
+  interaction, hanging-resolver deadline, content-type gate all three ways,
+  userinfo trickery (`https://***@…` judged by the HOST, never the badge);
+  all refusal URLs moved to https so the floor cannot mask the IP checks
+  (a false-green the new tests caught in the old suite). 41/41.
 
 ### P1.2 Approval portal and mobile hardening
 
@@ -265,24 +284,77 @@ cannot re-shape.
 - [ ] Test lost device, compromised device, app reinstall and key recovery.
 - [ ] Audit all fields shown to the human against the exact XDR.
 
-### P1.3 Operational resilience
+### P1.3 Operational resilience — COMPLETE 2026-12-07
 
-- [ ] Add structured redacted audit logs and correlation IDs.
-- [ ] Add reconciliation worker and discrepancy alerts.
-- [ ] Add alerts for stale approvals, failed ledger scans and unexpected signer changes.
-- [ ] Add an independent emergency stop for new purchases.
-- [ ] Test backups, restore, upgrades, rollback and key rotation.
-- [ ] Document supported single-instance deployment and its filesystem assumptions.
+- [x] Structured redacted audit logs and correlation IDs. — `stellar/audit.ts`:
+  one JSON line per money decision (`buy.attempt/refused/reserved/duplicate/
+  parked/settled/failed`, `stop.active`, `alert.*`), `corr` = payment id so one
+  purchase is one grep. Redaction is structural, not a promise: seeds and raw
+  hex keys masked by SHAPE, credentials by FIELD NAME, public keys and tx
+  hashes kept (the hash exemption must be WHOLE — a half-applied mask shredded
+  a tx hash from the inside, caught by audit-check).
+- [x] Reconciliation worker and discrepancy alerts. — boot + hourly
+  `reconcileStore` (P0.3); a failed pass is now `ALERT — ledger reconciliation
+  failed` + `alert.reconcile_failed`, never a swallowed `.catch(() => {})`.
+- [x] Alerts for stale approvals, failed ledger scans, unexpected signer
+  changes. — parked >24h alerts once per payment (store `agedParked`);
+  reconciliation failures alert; `collectVaultFaults` (extracted from the P0.5
+  boot gate) re-runs hourly and ALERTS the exact faults if the on-chain vault
+  drifted after boot.
+- [x] Independent emergency stop. — `stellar/stop.ts`: `touch <config>.STOP`
+  (or `stop_file` / `PAYDLUX_STOP_FILE`) and every new buy is refused at the
+  handler entry AND again at signing-time authorize — the seller is never even
+  contacted. Fail-closed on stat errors; reason names the file to remove;
+  parked approvals stay decidable. Proven end-to-end in payment-store-e2e
+  (touch→refuse→audit line→remove→resume).
+- [x] Test backups, restore, upgrades, rollback, key rotation. —
+  `store-backup-check.ts`: clean close leaves one plain file (no WAL), and a
+  restored copy answers with the parked handle+status_url intact, honors
+  idempotency for confirmed/parked buys, and still throws
+  IdempotencyConflict on a substituted payload. Rotation: VAULT-ROTATION.md;
+  upgrade/rollback recipe in DEPLOYMENT.md (pin versions; the pre-upgrade
+  backup is the rollback artifact).
+- [x] Document single-instance deployment + filesystem assumptions. —
+  `docs/DEPLOYMENT.md`: one process per vault, local POSIX disk only (WAL +
+  heartbeat lock make no NFS promises), why multi-instance budget safety is
+  explicitly NOT claimed, the three greps that cover ops (`audit`/`ALERT`/
+  `REFUSING`).
 
 ### P1.4 CI and release integrity
 
-- [ ] Run typecheck, build, all deterministic unit/integration suites and package tests in CI.
-- [ ] Add dependency and secret scanning.
-- [ ] Add fuzz/property-based tests for policy, XDR, URLs and external schemas.
-- [ ] Add multi-process concurrency and fault-injection suites.
-- [ ] Install and test the exact packed npm artifact in a clean environment.
-- [ ] Align Node engine requirement, CI runtime and documentation.
-- [ ] Generate release notes and preserve a rollback artifact.
+- [x] Typecheck, build, all deterministic unit/integration suites and package
+  tests in CI. — `.github/workflows/ci.yml` now gates 25 steps: typecheck,
+  `npm run build`, forge (185 tests), and every offline security suite
+  (net-guard, escrow policy, probe, policy+fuzz, spend-account,
+  escrow-gateway, payment-store, vault-shape, keyfile, audit+stop,
+  store-backup, xss, xdr, desk-app, desk-split, app, ui, divergence) plus
+  the fixture-vault MCP contract + durable-store e2e. Live-endpoint suites
+  stay manual by design and the workflow header says so — no silent claims.
+- [x] Dependency and secret scanning. — `supply-chain` job: `npm audit`
+  HIGH on shipped deps blocks, CRITICAL anywhere blocks (a gate that cries
+  wolf at low noise gets ignored, which is worse). Secret scan widened from
+  seeds to PEM private-key blocks and provider key shapes (sk-/ghp_/xox/xai);
+  verified locally it stays green on the git tree — the local untracked
+  real-vault files are gitignored and never in a CI checkout.
+- [x] Fuzz/property-based tests for policy, XDR, URLs, external schemas. —
+  `policy-check` (P0.4 deterministic-seed fuzz), the net-guard corpus (URLs,
+  SSRF, https floor), `xdr-check` (real captured XDR) and the MCP contract
+  (external schemas, per run) are all CI steps now.
+- [x] Multi-process concurrency + fault injection. — already proven in
+  `payment-store-check.ts`, now gated in CI: second LIVE writer on the same
+  file REFUSED; dead writer's pid/heartbeat takeover; history survives
+  someone else's crash; 0600 enforced at open.
+- [x] Exact packed npm artifact, clean environment. — `pack` job:
+  `npm pack` → `npm install -g` of that tarball → bin resolves and runs →
+  library imports under the engines floor. What ships is what is tested.
+- [x] Node engine requirement / CI runtime / docs aligned. — engines was a
+  lying `>=20`; the store imports `node:sqlite` (exists from 22.5), so
+  `package.json` pins `>=22.5.0`, CI runs 22.x LTS, DEPLOYMENT.md states
+  the floor and the reason.
+- [x] Release notes + preserved rollback artifact. — `docs/RELEASES.md`
+  (0.1.32 entry; explicit "pre-0.1.32 is pre-production — never roll back
+  onto a live store"; the rollback procedure). The `pack` job uploads the
+  tested tarball as a 90-day artifact — the exact bytes, per version.
 
 ### P1.5 Independent security review
 

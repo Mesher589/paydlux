@@ -26,6 +26,13 @@ export type NetGuard = {
     => Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>;
   maxBytes?: number;
   timeoutMs?: number;
+  /**
+   * P1.1: refuse plain http. Money travels in these requests — a seller
+   * endpoint on http is a seller whose traffic anyone on-path can read and
+   * rewrite. REQUIRED by default; the only opt-out is the same explicit
+   * allowPrivate a dev/CI harness already declares to reach localhost.
+   */
+  requireHttps?: boolean;
 };
 
 export type GuardedResponse = {
@@ -106,6 +113,11 @@ export async function guardedFetch(
   try { u = new URL(url); } catch { throw new Error(`not a valid URL: ${url}`); }
   if (u.protocol !== "https:" && u.protocol !== "http:")
     throw new Error(`refusing ${u.protocol} — only http(s) targets`);
+  // P1.1: https is the production floor. A plaintext request carrying a
+  // payment proof is readable AND rewritable on-path; only a harness that
+  // explicitly opted into private/dev endpoints may speak http.
+  if (u.protocol !== "https:" && (guard.requireHttps ?? !guard.allowPrivate))
+    throw new Error(`refusing ${url} — payments require https (a dev harness may opt out with allowPrivate)`);
   const host = u.hostname.replace(/^\[|\]$/g, "");
   const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`bad port on ${url}`);
@@ -115,8 +127,19 @@ export async function guardedFetch(
   if (net.isIP(host)) ip = host;
   else {
     let addrs: string[];
-    try { addrs = await (guard.resolve ?? dns.resolve)(host); }
-    catch { throw new Error(`DNS resolution failed for ${host}`); }
+    // P1.1: DNS gets an explicit deadline too — a hanging resolver must not
+    // hang the buy path (the transport timeout only starts AFTER resolution).
+    // NOTE: the timer is NOT unref'd on purpose — an unref'd timer is no
+    // anchor, and a hanging resolve would let the process exit silently.
+    let dnsTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      addrs = await Promise.race([
+        (guard.resolve ?? dns.resolve)(host),
+        new Promise<never>((_, rej) => { dnsTimer = setTimeout(() => rej(new Error(`DNS lookup for ${host} exceeded ${guard.timeoutMs ?? TIMEOUT}ms`)), guard.timeoutMs ?? TIMEOUT); }),
+      ]);
+    }
+    catch (e) { throw e instanceof Error && e.message.includes("DNS") ? e : new Error(`DNS resolution failed for ${host}`); }
+    finally { clearTimeout(dnsTimer); }
     if (!addrs.length) throw new Error(`no DNS records for ${host}`);
     if (addrs.some(isPrivateIp))
       throw new Error(`${host} resolves to a private/internal address — refusing`);
@@ -143,6 +166,14 @@ export async function guardedFetch(
       },
     },
     text: async () => text,
-    json: async () => JSON.parse(text),
+    // P1.1: a 200 of HTML is not an answer, however politely it is wrapped.
+    // If the server declared a content-type, it must say JSON; parse anyway
+    // when it declared nothing (plenty of real x402 headers do).
+    json: async () => {
+      const ct = (res.headers["content-type"] ?? res.headers["Content-Type"] ?? "").toString();
+      if (ct && !/json/i.test(ct))
+        throw new Error(`expected JSON but ${host} answered ${ct.split(";")[0]} — refusing to parse`);
+      return JSON.parse(text);
+    },
   };
 }

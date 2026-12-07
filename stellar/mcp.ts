@@ -29,6 +29,8 @@ import { PaydluxAgent, type PayResponse } from "./agent.ts";
 import { guardedFetch } from "./net-guard.ts";
 import { PolicyEngine, ReservationBook, type Policy } from "./policy.ts";
 import { PaymentStore, IdempotencyConflict, deriveIdemKey, reconcileStore } from "./payment-store.ts";
+import { audit, auditFor } from "./audit.ts";
+import { stopActive } from "./stop.ts";
 import { readEscrow, escrowOutcome, pendingEscrows } from "./escrow.ts";
 
 const HOME = "https://paydlux.com";
@@ -55,6 +57,10 @@ type Cfg = {
   shape: { masterWeight: number; thresholds: { low: number; med: number; high: number }; maxSigners: number };
   /** true when the file held no human seeds at all (written by agent-config) */
   agentOnly?: boolean;
+  /** P1.3: emergency-stop file. If it exists at purchase time, nothing buys.
+   *  Resolved in start() (config `stop_file`, PAYDLUX_STOP_FILE, else
+   *  alongside the state DB / config file) so it is independent of policy. */
+  stopFile?: string;
 };
 
 function arg(name: string): string | undefined {
@@ -108,6 +114,7 @@ function load(path: string): Cfg {
     approverPub: pubs.approver ? String(pubs.approver) : keys.approver ? pub(String(keys.approver)) : undefined,
     agentPub: String(pubs.agent ?? pub(String(keys.agent))),
     readOnly: flag("read-only"),
+    stopFile: raw.stop_file ? String(raw.stop_file) : (process.env.PAYDLUX_STOP_FILE || undefined),
     agentOnly,
     shape: {
       masterWeight: (raw.vault_shape?.masterWeight ?? 0),
@@ -410,11 +417,27 @@ export function buildServer(cfg: Cfg): McpServer {
     if (reseeded) console.error(`paydlux mcp: recovered ${reseeded} parked payment(s) from ${storePath}; their budget stays held until decided.`);
     // P0.3/P1.3: ask the LEDGER about every submitted/unknown payment at boot
     // and hourly after — proof settles holds; silence never releases them.
+    // P1.3: a failed ledger scan is an ALERT, not a shrug — holds stand
+    // (correct) but ops must know the proof machine stopped looking.
+    const reconAlert = (why: string) => { console.error(`paydlux mcp: ALERT — ledger reconciliation failed: ${why}`); audit("alert.reconcile_failed", { why: why.slice(0, 120) }); };
     void reconcileStore(store, cfg.network as "public" | "testnet").then((s) => {
       if (s.length) console.error(`paydlux mcp: reconciled ${s.length} payment(s) against the ledger.`);
-    }).catch(() => { /* offline boot: holds stand, next pass will look again */ });
-    const timer = setInterval(() => { void reconcileStore(store!, cfg.network as "public" | "testnet").catch(() => {}); }, 3_600_000);
+    }).catch((e) => reconAlert((e as Error).message));
+    const timer = setInterval(() => { void reconcileStore(store!, cfg.network as "public" | "testnet").catch((e) => reconAlert((e as Error).message)); }, 3_600_000);
     timer.unref?.();
+    // P1.3: stale-approval alerts. A parked payment older than a day means
+    // either the human never saw it or forgot it — both are worth saying,
+    // once per payment, not every hour.
+    const staleWarned = new Set<string>();
+    const alerter = setInterval(() => {
+      for (const p of store!.agedParked(24 * 3_600_000)) {
+        if (staleWarned.has(p.id)) continue;
+        staleWarned.add(p.id);
+        console.error(`paydlux mcp: ALERT — approval ${p.handle} has been parked for over 24h (payment ${p.id}); its budget hold is still live.`);
+        audit("alert.parked_stale", { corr: p.id, age_h: Math.round((Date.now() - p.updated_at) / 3_600_000) });
+      }
+    }, 3_600_000);
+    alerter.unref?.();
   } else if (!cfg.readOnly) {
     console.error(`paydlux mcp: WARNING — no PAYDLUX_STATE_DB: reservations and approvals live only in RAM; a restart drops them (roadmap P0.1). Set PAYDLUX_STATE_DB=<path> for durable state.`);
   }
@@ -585,6 +608,14 @@ export function buildServer(cfg: Cfg): McpServer {
       // out (PDX-09) — clients route on these hints.
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, async ({ url, body, purchase_key }) => {
+      audit("buy.attempt", { corr: purchase_key ?? deriveIdemKey(url, body, cfg.payee ?? ""), url: url.slice(0, 200) });
+      // P1.3: the stop gates the ATTEMPT — a stopped server does not even
+      // knock on the seller's door. (authorize() gates it again at the
+      // signing boundary; two gates, because one can be forgotten.)
+      {
+        const st0 = stopActive(cfg.stopFile);
+        if (st0) { audit("stop.active", { at: "buy" }); return text({ ok: false, reason: `emergency_stop: ${st0.reason}` }); }
+      }
       // PDX-11/12 (round-3 audit), enforced INSIDE the buying call:
       //  - The daily budget must cover BOTH funding accounts: vault payments
       //    AND escrow locks created from the buyer account (PAYDLUX_BUYER_SECRET).
@@ -619,8 +650,14 @@ export function buildServer(cfg: Cfg): McpServer {
         },
         authorize: async (t) => {
           if (t.amount == null || Number.isNaN(t.amount)) return null; // nothing to price-check
+          const say = (why: string) => { if (dctxRef.v) auditFor(dctxRef.v.paymentId)("buy.refused", { rule: why.slice(0, 40), amount: t.amount }); return why; };
+          // P1.3: the emergency stop is checked HERE, at the money boundary,
+          // on EVERY buy — not at boot. Touch the file mid-session and the
+          // next authorize refuses; remove it and buys resume. No restart.
+          const st = stopActive(cfg.stopFile);
+          if (st) { audit("stop.active", { at: "authorize", amount: t.amount }); return `emergency_stop: ${st.reason}`; }
           const to = t.vault ?? cfg.payee;
-          if (!to) return "the seller named no paying account and no default payee is configured";
+          if (!to) return say("the seller named no paying account and no default payee is configured");
           const v = await vault(cfg);
           const spent = await spentTodayFor(cfg.network, v.address, v.token, { includeEscrowCreates: true });
           // The buyer account funds escrow independently of the vault (the
@@ -638,14 +675,14 @@ export function buildServer(cfg: Cfg): McpServer {
           }
           policy.seedFromLedger(spent.total + buyerSpent);
           const verdict = policy.check({ amount: t.amount, payee: to });
-          if (!verdict.ok) return `${(verdict as any).rule}: ${(verdict as any).detail}`;
+          if (!verdict.ok) return say(`${(verdict as any).rule}: ${(verdict as any).detail}`);
           // PDX-12: the ledger check above only sees CONFIRMED money. Reserve
           // the in-flight amount NOW — synchronously after the last await, so
           // concurrent buys cannot both claim the same remaining budget.
           const room = policy.policy.dailyBudget - (spent.total + buyerSpent);
           held = book.tryReserve(v.address, t.amount, room);
           if (held === null)
-            return `daily_budget: ${t.amount} would exceed today's remaining ${Math.max(0, room - book.reserved(v.address)).toFixed(2)} once in-flight purchases (${book.reserved(v.address).toFixed(2)} reserved) are counted`;
+            return say(`daily_budget: ${t.amount} would exceed today's remaining ${Math.max(0, room - book.reserved(v.address)).toFixed(2)} once in-flight purchases (${book.reserved(v.address).toFixed(2)} reserved) are counted`);
           // P0.1 idempotency: with a durable store, every purchase gets a
           // record BEFORE anything moves. Same key + same payload = the
           // original purchase is reported back, never a second one (a retry
@@ -657,11 +694,14 @@ export function buildServer(cfg: Cfg): McpServer {
               const r = store.beginBuy({ idemKey: key, payloadSeed: `${url}\n${body ?? ""}\n${v.address}`, account: v.address, amount: t.amount, asset: v.token.code, url });
               if (r.duplicate) {
                 book.release(held); held = null;
+                auditFor(r.payment.id)("buy.duplicate", { state: r.payment.state });
                 return `duplicate_purchase: this purchase already exists (${r.payment.id}, state ${r.payment.state}${r.payment.handle ? `, handle ${r.payment.handle}` : ""}) — the original was returned instead of buying twice. Poll paydlux_payment_status for it, or use a new purchase_key for a genuinely new purchase.`;
               }
               dctxRef.v = { paymentId: r.paymentId, reservationId: r.reservationId };
+              auditFor(r.paymentId)("buy.reserved", { amount: t.amount });
             } catch (e) {
               book.release(held); held = null;
+              audit("buy.store_fail", { why: (e as Error).message.slice(0, 120) });
               if (e instanceof IdempotencyConflict) return `idempotency_conflict: ${e.message}`;
               return `payment store error: ${(e as Error).message}`;
             }
@@ -689,13 +729,15 @@ export function buildServer(cfg: Cfg): McpServer {
         if (res.ok && res.tx) {
           store.transition(dctxRef.v!.paymentId, "SUBMITTED", ["RECEIVED", "VALIDATED", "RESERVED"]);
           store.transition(dctxRef.v!.paymentId, "CONFIRMED", ["SUBMITTED"], { tx_hash: String(res.tx) });
-          store.release(dctxRef.v!.reservationId); // ledger now counts it; the provisional hold's job is done
+          store.release(dctxRef.v!.reservationId);
+          auditFor(dctxRef.v!.paymentId)("buy.settled", { txHash: String(res.tx) }); // ledger now counts it; the provisional hold's job is done
         } else if (res.ok) {
           // 200 but no tx to prove settlement: the ledger decides, not the seller.
           store.transition(dctxRef.v!.paymentId, "UNKNOWN", ["RECEIVED", "VALIDATED", "RESERVED"]);
         } else if (!keepReservation(res)) {
           store.transition(dctxRef.v!.paymentId, "FAILED_DEFINITIVE", ["RECEIVED", "VALIDATED", "RESERVED"], { result_json: JSON.stringify({ reason: res.reason ?? res.error ?? null }) });
           store.release(dctxRef.v!.reservationId);
+          auditFor(dctxRef.v!.paymentId)("buy.failed", { why: String(res.reason ?? res.error ?? "").slice(0, 120) });
         }
       }
       // PDX-14: only this exact status URL, for this exact handle, is pollable.
@@ -705,6 +747,7 @@ export function buildServer(cfg: Cfg): McpServer {
       if (store && dctxRef.v && needsApproval && res.handle) {
         store.setHandle(dctxRef.v!.paymentId, res.handle, res.statusUrl);          // durable park: no expiry
         store.transition(dctxRef.v!.paymentId, "AWAITING_APPROVAL", ["RECEIVED"]);
+        auditFor(dctxRef.v!.paymentId)("buy.parked", { handle: String(res.handle) });
       }
       return text({
         ok: res.ok,
@@ -837,35 +880,15 @@ export function buildServer(cfg: Cfg): McpServer {
 
 // ------------------------------------------------------------------- main
 
-export async function start() {
-  const file = resolve(process.cwd(), arg("file") ?? process.env.PAYDLUX_VAULT_FILE ?? "paydlux-vault.json");
-  const cfg = load(file);
-  if (!cfg.agentOnly) {
-    // PDX-03, hardened after the round-2 re-audit (Dec 2026): a warning let
-    // every existing user keep running a process that can read the owner's
-    // and the approver's signing seeds. A process that buys should not sit on
-    // the keys of the humans who cap it. Read-only mode may still use a legacy
-    // file (it cannot spend); buying requires the agent-config shape, or an
-    // explicit --allow-legacy-vault from someone who has read this message.
-    if (!cfg.readOnly && !flag("allow-legacy-vault")) {
-      console.error(`paydlux mcp: REFUSING to start in buy mode from ${file} — that file contains the human signing seeds.`);
-      console.error(`  Fix: run \`paydlux agent-config --file ${file}\` and point --file at the file it writes (agent key + public keys only, no human seeds).`);
-      console.error(`  Or accept the weaker isolation knowingly: add --allow-legacy-vault. Or buy nothing: add --read-only.`);
-      process.exit(1);
-    }
-    console.error(`paydlux mcp: WARNING — ${file} contains the human signing seeds${cfg.readOnly ? " (read-only mode: no buying tools exposed, acceptable)" : " — started anyway via --allow-legacy-vault"}. Run \`paydlux agent-config --file ${file}\` and point --file at the result, so this process never reads a human seed.`);
-  }
-  // P0.5: buy mode does not start on an UNVERIFIED vault. Every number that
-  // decides whether our spend can move — signers, weights, thresholds, the
-  // token's trustline — is read back from the chain and compared to the
-  // config BEFORE any tool exists to buy with. A stranger signer, a moved
-  // threshold, a config pointing at the other network's address: no tools,
-  // no buys, process exits. (The network itself is bound structurally: the
-  // account is loaded from the Horizon URL of the configured network, so an
-  // address from the other network does not exist and the load throws.)
-  if (!cfg.readOnly) {
-    let faults: string[] = [];
-    try {
+/**
+ * P0.5/P1.3: all vault-truth questions, asked of the chain, answered as
+ * fault strings (empty = vouched). Boot REFUSES to start on any fault; the
+ * hourly runtime pass ALERTS on them — a signer added after boot must ring
+ * a bell, not wait for the next restart.
+ */
+async function collectVaultFaults(cfg: Cfg): Promise<string[]> {
+  let faults: string[] = [];
+  try {
       const acc = await new Horizon.Server(cfg.network === "public"
         ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org", { allowHttp: false })
         .loadAccount(cfg.vault);
@@ -892,9 +915,44 @@ export async function start() {
         thresholds: sh.thresholds,
         token: (await vault(cfg)).token, // exactly the Asset the spend path will use — one source of truth
       });
-    } catch (e) {
-      faults = [`vault ${cfg.vault} could not be verified on ${cfg.network}: ${(e as Error).message}`];
+  } catch (e) {
+    faults = [`vault ${cfg.vault} could not be verified on ${cfg.network}: ${(e as Error).message}`];
+  }
+  return faults;
+}
+
+export async function start() {
+  const file = resolve(process.cwd(), arg("file") ?? process.env.PAYDLUX_VAULT_FILE ?? "paydlux-vault.json");
+  const cfg = load(file);
+  // P1.3: if the config names no stop file, its default sits NEXT TO the
+  // state DB (or the vault config) — a path an operator can touch(1) into
+  // existence without editing anything the buying process reads or writes.
+  if (!cfg.stopFile) cfg.stopFile = `${file}.STOP`;
+  if (!cfg.agentOnly) {
+    // PDX-03, hardened after the round-2 re-audit (Dec 2026): a warning let
+    // every existing user keep running a process that can read the owner's
+    // and the approver's signing seeds. A process that buys should not sit on
+    // the keys of the humans who cap it. Read-only mode may still use a legacy
+    // file (it cannot spend); buying requires the agent-config shape, or an
+    // explicit --allow-legacy-vault from someone who has read this message.
+    if (!cfg.readOnly && !flag("allow-legacy-vault")) {
+      console.error(`paydlux mcp: REFUSING to start in buy mode from ${file} — that file contains the human signing seeds.`);
+      console.error(`  Fix: run \`paydlux agent-config --file ${file}\` and point --file at the file it writes (agent key + public keys only, no human seeds).`);
+      console.error(`  Or accept the weaker isolation knowingly: add --allow-legacy-vault. Or buy nothing: add --read-only.`);
+      process.exit(1);
     }
+    console.error(`paydlux mcp: WARNING — ${file} contains the human signing seeds${cfg.readOnly ? " (read-only mode: no buying tools exposed, acceptable)" : " — started anyway via --allow-legacy-vault"}. Run \`paydlux agent-config --file ${file}\` and point --file at the result, so this process never reads a human seed.`);
+  }
+  // P0.5: buy mode does not start on an UNVERIFIED vault. Every number that
+  // decides whether our spend can move — signers, weights, thresholds, the
+  // token's trustline — is read back from the chain and compared to the
+  // config BEFORE any tool exists to buy with. A stranger signer, a moved
+  // threshold, a config pointing at the other network's address: no tools,
+  // no buys, process exits. (The network itself is bound structurally: the
+  // account is loaded from the Horizon URL of the configured network, so an
+  // address from the other network does not exist and the load throws.)
+  if (!cfg.readOnly) {
+    const faults = await collectVaultFaults(cfg);
     if (faults.length) {
       console.error(`paydlux mcp: REFUSING to start — the on-chain vault does not match the config (${faults.length} fault(s)):`);
       for (const f of faults) console.error(`  ✗ ${f}`);
@@ -902,6 +960,18 @@ export async function start() {
       process.exit(1);
     }
     console.error(`paydlux mcp: vault ${cfg.vault} verified on-chain — expected signers, weights, thresholds ${cfg.shape.thresholds.low}/${cfg.shape.thresholds.med}/${cfg.shape.thresholds.high}, token trustline all match.`);
+    // P1.3: ask again, hourly. A vault that was clean at boot and gained a
+    // stranger signer at noon must ALERT by ~1pm, not at the next restart.
+    const recheck = setInterval(() => {
+      void collectVaultFaults(cfg).then((f) => {
+        if (f.length) {
+          console.error(`paydlux mcp: ALERT — the on-chain vault no longer matches the config (${f.length} issue(s)) — new purchases are unsafe until this is understood:`);
+          for (const x of f) console.error(`  ✗ ${x}`);
+          audit("alert.vault_changed", { faults: f.length, first: String(f[0]).slice(0, 140) });
+        }
+      });
+    }, 3_600_000);
+    recheck.unref?.();
   }
   const server = buildServer(cfg);
   await server.connect(new StdioServerTransport());

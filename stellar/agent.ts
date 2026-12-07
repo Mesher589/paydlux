@@ -11,6 +11,7 @@ import { createEscrow, reviewSellerEscrowTerms, type BuyerEscrowPolicy } from ".
 import { guardedFetch } from "./net-guard.ts";
 
 const PAY_HEADER = "x-payment";
+let warnedFetchInjection = false; // P1.1: injected-fetch warning fires once per process
 
 export type AgentConfig = {
   /** the agent's own key. One of two signers on the vault. */
@@ -101,7 +102,16 @@ export class PaydluxAgent {
   private http(): (url: string, init?: { method?: string; body?: string; headers?: Record<string, string> }) => Promise<{
     ok: boolean; status: number; headers: { get(n: string): string | null }; text(): Promise<string>; json(): Promise<unknown>;
   }> {
-    if (this.cfg.fetch) return this.cfg.fetch as never;
+    if (this.cfg.fetch) {
+      // P1.1: an injected fetch bypasses every protection in net-guard.
+      // Legitimate in tests; LOUD in production — nobody should ship it
+      // without seeing it in the log at least once.
+      if (!warnedFetchInjection) {
+        warnedFetchInjection = true;
+        console.error("paydlux agent: WARNING — an injected fetch is in use; the SSRF guard, https floor and byte caps are BYPASSED. Test harnesses only.");
+      }
+      return this.cfg.fetch as never;
+    }
     return (url, init) => guardedFetch(url, init, {
       allowPrivate: this.cfg.allowPrivateEndpoints,
       resolve: this.cfg.resolveDns,

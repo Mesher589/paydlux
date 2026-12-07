@@ -17,7 +17,7 @@
  * Run: PAYDLUX_CHECK_VAULT=<agent-config> npx tsx stellar/payment-store-e2e-check.ts
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PaymentStore } from "./payment-store.ts";
@@ -101,6 +101,17 @@ const goodTxt = JSON.stringify(good?.result ?? good);
 ok("polling the recovered handle works after the reboot", !/refusing status_url/.test(goodTxt), goodTxt.slice(0, 200));
 const bad: any = await call(4, "tools/call", { name: "paydlux_payment_status", arguments: { status_url: "https://seller.example/OTHER", handle: "e2e-handle" } });
 ok("a substituted path is still refused", /refusing status_url/.test(JSON.stringify(bad?.result ?? bad)));
+
+// ---- P1.3: emergency stop, end to end. The default stop file sits next to
+// the vault config; touching it must refuse NEW buys instantly (before the
+// seller is even contacted), and removing it must resume them.
+writeFileSync(VAULT_FILE + ".STOP", "");
+const stopped: any = await call(5, "tools/call", { name: "paydlux_buy", arguments: { url: "https://seller.example/api", purchase_key: "stop-test-1" } });
+ok("emergency stop: touching the STOP file refuses new buys", /emergency_stop/.test(JSON.stringify(stopped?.result ?? stopped)), JSON.stringify(stopped).slice(0, 160));
+ok("the refusal is audited", /"ev":"stop\.active"/.test(err), err.slice(-200));
+rmSync(VAULT_FILE + ".STOP", { force: true });
+const resumed: any = await call(6, "tools/call", { name: "paydlux_buy", arguments: { url: "https://seller.example/api", purchase_key: "stop-test-2" } });
+ok("removing the file resumes buying (any later refusal is the seller, not the stop)", !/emergency_stop/.test(JSON.stringify(resumed?.result ?? resumed)));
 
 child.kill("SIGTERM");
 console.log(fails ? `\n${fails} FAILURES` : "\nall good");
