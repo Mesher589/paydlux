@@ -9,6 +9,35 @@ code-level detail lives in SECURITY.md. The formal trio:
 [`PRODUCTION-ROADMAP.md`](PRODUCTION-ROADMAP.md) (P0/P1/P2 backlog with
 current implementation status).
 
+## P0 status (2026-12-07): COMPLETE
+
+All five P0 blocks are done, each with adversarial tests pinned to real
+captured data — the full record, item by item, is in
+[`PRODUCTION-ROADMAP.md`](PRODUCTION-ROADMAP.md):
+
+- **P0.1** durable payments: SQLite store, idempotent buys, survives restart.
+- **P0.2** atomic reservations: budget held before anything moves, kept
+  through approvals, released only on definitive failure; one writer per
+  store file, so two processes cannot double-spend the same room.
+- **P0.3** complete Stellar accounting: every operation that can reduce
+  funds or create a lock (incl. path payments by GIVEN amount, clawback,
+  claimable-balance locks) counted from Horizon, fail-closed on any gap —
+  fixtures parsed verbatim from live captures, so the mock cannot lie.
+- **P0.4** strict policy validation: one validator gates BOTH boot and
+  every purchase; fuzz-proven (800+ seeded malformed configs/pushes) that
+  garbage cannot loosen a limit.
+- **P0.5** on-chain vault verification + key isolation: buying mode will
+  not start unless the chain itself confirms signers, weights, thresholds,
+  trustline and network match the config — and the config cannot lower its
+  own floor. Key files: one 0600 module, atomic writes, symlinks refused;
+  the agent process holds no human seeds. Rotation/recovery:
+  [`VAULT-ROTATION.md`](VAULT-ROTATION.md).
+
+What P0 does NOT claim: multi-instance safety (one writer per store, by
+refusal), mainnet burn-in (demo still serves the testnet vault — pending
+owner decision), or any guarantee about sellers — the policy engine guards
+what WE pay, never what we receive.
+
 ## The decision (made 2026-12-06)
 
 **Option A — non-custodial — is the foundation. Option B is reserved for

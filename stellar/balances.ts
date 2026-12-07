@@ -1,10 +1,10 @@
 // Balance check for a Paydlux vault and its payee, straight off the ledger.
 // Run:  npx tsx stellar/balances.ts [path/to/paydlux-vault.json]
-import { readFileSync } from "node:fs";
 import { Horizon } from "@stellar/stellar-sdk";
+import { readKeyFile } from "./keyfile.ts";
 
 const file = process.argv[2] ?? "paydlux-vault.json";
-const d: any = JSON.parse(readFileSync(file, "utf8"));
+const d: any = readKeyFile(file); // P0.5: a seed file the world can read is refused HERE too — the rule is not per-script
 const h = new Horizon.Server(d.network === "public"
   ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org");
 

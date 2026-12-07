@@ -33,6 +33,10 @@ writeFileSync(file, JSON.stringify({
   vault: vault.publicKey(),
   payee: { address: payee.publicKey() },
   policy: { maxPerPayment: 5, dailyBudget: 10 },
+  // what the chain MUST show at boot (P0.5): this fixture is a 2-of-2 —
+  // master 1 + principal 1, every threshold 2. The floor (thresholds >= 2,
+  // master below them) still binds.
+  vault_shape: { masterWeight: 1, thresholds: { low: 2, med: 2, high: 2 }, maxSigners: 3 },
   keys: { vault: vault.secret(), principal: principal.secret(), approver: approver.secret(), agent: agent.secret() },
 }));
 chmodSync(file, 0o600);

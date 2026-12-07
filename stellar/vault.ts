@@ -144,6 +144,90 @@ export function assetMatches(token: Asset, rec: any): boolean {
 }
 
 /**
+ * Does the ON-CHAIN vault match what the config believes it is? (P0.5)
+ *
+ * Every number here is money: a signer nobody configured is a stranger who
+ * can co-sign our spend; a threshold of 1 means one key (possibly the master
+ * seed sitting in a file) moves everything; a vault loaded "from mainnet"
+ * that is really a testnet address means the config points at nothing.
+ *
+ * The network check is STRUCTURAL: the account is loaded from the Horizon
+ * URL derived from the configured network, so an address that lives on the
+ * other network simply does not exist here — the load throws. What this
+ * function adds is the identity audit of an account that DOES exist:
+ *   - the signer set is EXACTLY the expected set (no strangers, none missing),
+ *   - every signer's weight is exactly as expected (fail closed),
+ *   - thresholds are exactly as expected,
+ *   - the master key may never act alone (weight < low threshold),
+ *   - the token the agent is told to spend has a real trustline (or the vault
+ *     is native-XLM, which needs none).
+ * A balance too small to ever cover maxPerPayment is a warning, not a fault:
+ * an empty vault refuses to buy at spend time anyway, and "you are poor" is
+ * not a configuration lie.
+ *
+ * Returns human-readable faults ([] = the chain vouches for this vault).
+ */
+export function verifyVaultShape(acc: any, expect: {
+  address: string;
+  maxSigners?: number;                  // cap on non-master signers (strangers multiply one config edit at a time)
+  signers: Record<string, number>;      // key -> exact expected weight (master by address)
+  optional?: Record<string, number>;    // key -> weight IF PRESENT (absent is fine; wrong weight faults)
+  thresholds: { low: number; med: number; high: number };
+  token: Asset;
+}): string[] {
+  const faults: string[] = [];
+  // both shapes must pass: the Horizon JSON record (.account) and the SDK
+  // Account model (.accountId() method) — whichever caller hands us.
+  const named = typeof acc?.accountId === "function" ? acc.accountId() : String(acc?.account ?? "");
+  if (named !== expect.address)
+    faults.push(`account record names ${named || "?"}, expected ${expect.address}`);
+
+  const onChain = (acc.signers ?? []) as any[];
+  const seen = new Map<string, number>();
+  for (const s of onChain) {
+    if (s.key === expect.address) { seen.set(expect.address, Number(s.weight)); continue; }
+    if (s.type === "sha256_hash" || s.type === "preauth_tx") continue; // protocol-internal, not co-signers
+    seen.set(String(s.key), Number(s.weight));
+  }
+  if (expect.maxSigners !== undefined && seen.size > expect.maxSigners)
+    faults.push(`${seen.size} co-signers on the account, config expects at most ${expect.maxSigners}`);
+  for (const [key, w] of Object.entries(expect.signers)) {
+    const actual = seen.get(key);
+    if (actual === undefined) faults.push(`signer ${key} is configured (weight ${w}) but NOT on the account`);
+    else if (actual !== w) faults.push(`signer ${key} has weight ${actual} on-chain, config expects ${w}`);
+  }
+  for (const [key, w] of Object.entries(expect.optional ?? {})) {
+    const actual = seen.get(key);
+    if (actual !== undefined && actual !== w) faults.push(`optional signer ${key} has weight ${actual} on-chain, config expects ${w}`);
+  }
+  for (const [key, w] of seen) {
+    if (!(key in expect.signers) && !(key in (expect.optional ?? {})))
+      faults.push(`UNEXPECTED signer ${key} weight ${w} — not in the vault config; refusing to trust a co-signer we cannot name`);
+  }
+
+  const th = acc?.thresholds ?? {};
+  for (const lvl of ["low", "med", "high"] as const) {
+    const actual = Number(th[`${lvl}_threshold`]);
+    if (!Number.isInteger(actual)) faults.push(`${lvl} threshold is not a number on-chain (read ${th[`${lvl}_threshold`]})`);
+    else if (actual !== expect.thresholds[lvl]) faults.push(`${lvl} threshold is ${actual} on-chain, config expects ${expect.thresholds[lvl]}`);
+  }
+
+  // The master seed is the one key that lives in files. If it can reach any
+  // threshold alone, every file-permission story in this codebase is moot.
+  const masterW = seen.get(expect.address) ?? 0;
+  const lowT = Number(th.low_threshold);
+  if (Number.isFinite(lowT) && masterW >= lowT && lowT > 0)
+    faults.push(`master key weight ${masterW} meets/exceeds low threshold ${lowT} — the vault seed could act alone`);
+
+  if (expect.token.getAssetType() !== "native") {
+    const code = expect.token.getCode(), iss = expect.token.getIssuer()!;
+    const has = ((acc.balances ?? []) as any[]).some((b) => b.asset_type !== "native" && b.asset_code === code && b.asset_issuer === iss);
+    if (!has) faults.push(`vault has no trustline for ${code}:${iss.slice(-6)} — it could never hold the token the agent is told to spend`);
+  }
+  return faults;
+}
+
+/**
  * Turn a token name from a config file into an Asset.
  *
  * "XLM" is not a token. It is the ledger's own currency, and it behaves

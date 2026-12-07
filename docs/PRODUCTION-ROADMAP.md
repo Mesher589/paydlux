@@ -70,17 +70,43 @@ polling works after reboot, path substitution still refused) — both in CI._
 
 **Acceptance:** Restarting any customer-operated process does not lose a pending approval or create a duplicate payment. — **met for the single-instance mode; see tests above.**
 
-### P0.2 Atomic spending reservations
+### P0.2 Atomic spending reservations — COMPLETE 2026-12-07
 
-- [ ] Define budget identity as `(funding account, asset identity, policy period)`.
-- [ ] Reserve before submission/approval using an atomic compare-and-reserve operation.
-- [ ] Keep reservations for approval-pending and ambiguous payments.
-- [ ] Release only on definitive failure, denial or cancellation.
-- [ ] Move confirmed settled amounts from reservations into ledger snapshots without double counting.
-- [ ] Add cross-process locking for the supported single-host deployment.
-- [ ] Do not advertise multi-instance safety until a shared transactional backend exists.
+- [x] Budget identity: the reservation book keys on `(funding account,
+  UTC-day)` (`ReservationBook.dayKey`); asset identity is enforced where the
+  money actually is — every `spentTodayFor` ledger scan filters by
+  `assetMatches`, and the token is pinned per process by the vault config,
+  so a reservation and the ledger total it guards can never speak different
+  assets.
+- [x] Reserve before anything moves: in-process `tryReserve` runs
+  synchronously after the last await (no interleave), and the durable
+  `PaymentStore.beginBuy` is a SQLite `BEGIN IMMEDIATE` insert of payment +
+  reservation as one transaction — the compare-and-reserve is atomic across
+  processes, not just within one.
+- [x] Approval-pending and ambiguous payments KEEP their reservation:
+  parked (`AWAITING_APPROVAL`) rows carry `expires_at = NULL` — no expiry
+  until a human decides — and `UNKNOWN` (200-but-no-tx) holds until the
+  ledger reconcile resolves it. Releasing a pending approval is how double
+  spends are born.
+- [x] Release only on `FAILED_DEFINITIVE` (or a denial/cancel that lands
+  there); every other outcome keeps the budget held.
+- [x] The handoff is one-directional: `CONFIRMED` requires a `tx_hash` in
+  the same guarded transition, and the reservation is released only after —
+  from that moment the ledger scan (which now counts the settled payment)
+  owns the number. No window counts it twice, none drops it.
+- [x] Cross-process locking for the supported single host: the store holds
+  a writer heartbeat (`meta.writer` + live-pid probe); a second live process
+  on the same file is REFUSED, and a crashed writer's heartbeat is taken
+  over as recovery. WAL + `busy_timeout` serialise readers meanwhile.
+- [x] Multi-instance is NOT advertised — the refusal message itself points
+  at the shared-transactional-backend work (PRODUCTION-SPEC §10).
 
-**Acceptance:** Concurrent and delayed approvals cannot exceed the configured budget, including escrow locks.
+**Acceptance met:** concurrency is covered at both layers (sync in-process
+CAS + SQLite immediate transaction), delayed approvals hold durable budget,
+escrow creates count as locks (`includeEscrowCreates`), and the buyer's
+out-of-band account is folded into the same day-count (PDX-11). Proven by
+payment-store rounds incl. (16) live reconcile, and mcp-check idempotency/
+budget suites.
 
 ### P0.3 Complete Stellar accounting — COMPLETE 2026-12-07
 
@@ -149,17 +175,64 @@ boot, and any policy made invalid afterwards stops it at the boundary.
 policy-check 52/52; typecheck, build, forge 185/185, mcp-check,
 escrow suites, xss, desk-app, store e2e all green.
 
-### P0.5 On-chain vault verification and key isolation
+### P0.5 On-chain vault verification and key isolation — COMPLETE 2026-12-07
 
-- [ ] Verify network, master weight, thresholds and exact signer identities/weights.
-- [ ] Detect unexpected signers and refuse buying mode.
-- [ ] Enforce restrictive vault/config file permissions in every CLI and MCP path.
-- [ ] Harden atomic writes and symlink handling.
-- [ ] Keep principal/approver secrets out of agent/MCP runtime.
-- [ ] Isolate any escrow-funder key in a dedicated limited-balance account and signer path.
-- [ ] Add rotation, revocation and recovery runbooks.
+- [x] `verifyVaultShape()` (vault.ts) audits the on-chain account against
+  the config: exact signer identities AND exact weights, thresholds, the
+  master-never-reaches-a-threshold rule, and the token trustline. The
+  NETWORK is bound structurally — the account is loaded from the Horizon
+  URL of the configured network, so an address from the other network does
+  not exist there and the boot refuses. A mandate envelope built for the
+  wrong network fails its signature against the wrong passphrase at
+  submit — both directions refuse.
+- [x] Unexpected signers are a hard fault — at weight 0 as well as weight
+  1 ("we do not vouch for a co-signer we cannot name") — and the MCP server
+  in BUY mode exits before registering a single tool: `REFUSING to start —
+  the on-chain vault does not match the config`. The config file may ADAPT
+  the expectation to its custody shape (`vault_shape`: a 2-of-2 testnet
+  fixture declares master 1) but can never LOWER the floor: thresholds
+  ≥2/2/2, master below every threshold, ≤maxSigners named keys — checked
+  before the chain is even asked, so a lying file cannot widen its own
+  leash.
+- [x] File permissions are one module now (`stellar/keyfile.ts`): one
+  wording of the 0600 rule, used by every CLI vault read (6 sites), the
+  agent-config loader, balances/donate-live/site-qr/fund-wallet helpers,
+  the MCP loader (had its own, kept) and the payment store. Scripts that
+  previously read vault seeds UNGUARDED (balances, donate-live,
+  make-site-qr, make-fund-wallet) are now guarded — the audit found four.
+- [x] Atomic writes everywhere seeds change hands: tmp file opened
+  `O_CREAT|O_EXCL|O_NOFOLLOW` at 0600 (can only come out tighter), fsync,
+  rename. The old `writeFileSync`+`chmod` left a window where a fresh key
+  sat group-readable until chmod caught up, and a crash mid-write truncated
+  the old file. Reads go through a no-follow fd: key files cannot be
+  symlinks, TOCTOU-swapped, or rendered THROUGH a link.
+- [x] Principal/approver seeds stay out of the agent runtime (unchanged
+  from PDX-03, now proven by mcp-check): buy mode refuses legacy vault
+  files containing human seeds outright; the agent-config shape carries
+  public keys only.
+- [x] The escrow/buyer key (`PAYDLUX_BUYER_SECRET`) is never a vault
+  signer (`stellar/agent.ts` refuses to spend the agent key on escrow
+  creates), lives in its own low-balance account, counts AGAINST the vault
+  budget, and its rotation is in the runbook.
+- [x] `docs/VAULT-ROTATION.md`: rotation (additive-then-drop, no lockout
+  window), revocation (what to do when boot's `UNEXPECTED signer` alarm
+  fires), recovery (why master-only recovery is deliberately unreachable
+  while the running keys are healthy), cold-storage master as the only
+  sound insurance, and the funder-key path.
 
-**Acceptance:** Agent/MCP compromise cannot expose principal/approver secrets or authorize a transfer outside the on-ledger mandate.
+Tests: `vault-shape-check` 20/20 (pure, adversarial — both caller shapes,
+stranger-at-weight-0, thresholds as strings, missing numbers, wrong
+issuer's USDC); `keyfile-check` 15/15 (five loose modes refused naming the
+fix; 0600-exact atomic writes; symlink read refused, symlink write
+impossible); mcp-check +3 boot tests (clean vault verifies on-chain
+before any tool exists; wrong master-weight claim refused; floor-lowering
+file refused pre-chain).
+
+**Acceptance met:** buying mode cannot start on a vault whose network,
+signers, weights, thresholds, trustline or file permissions are wrong —
+each case is a refusal to boot, proven by spawn-level tests, and an agent
+compromise sees only the agent key, only 0600 files, and only a vault it
+cannot re-shape.
 
 ### P0.6 Independent transaction verification
 

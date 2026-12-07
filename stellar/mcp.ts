@@ -20,11 +20,11 @@
 import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Asset, Keypair } from "@stellar/stellar-sdk";
+import { Asset, Horizon, Keypair } from "@stellar/stellar-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { StellarVault, assetMatches, type Network } from "./vault.ts";
+import { StellarVault, assetMatches, parseToken, verifyVaultShape, type Network } from "./vault.ts";
 import { PaydluxAgent, type PayResponse } from "./agent.ts";
 import { guardedFetch } from "./net-guard.ts";
 import { PolicyEngine, ReservationBook, type Policy } from "./policy.ts";
@@ -48,6 +48,11 @@ type Cfg = {
   approverPub?: string;
   agentPub: string;
   readOnly: boolean;
+  /** P0.5: what the vault MUST look like on-chain. Declared by the file
+   *  (`vault_shape`), verified against the chain at boot. Defaults are the
+   *  canonical Paydlux mainnet vault: seed weight 0, every operation needs
+   *  2-of-N, at most 3 named co-signers. */
+  shape: { masterWeight: number; thresholds: { low: number; med: number; high: number }; maxSigners: number };
   /** true when the file held no human seeds at all (written by agent-config) */
   agentOnly?: boolean;
 };
@@ -104,6 +109,15 @@ function load(path: string): Cfg {
     agentPub: String(pubs.agent ?? pub(String(keys.agent))),
     readOnly: flag("read-only"),
     agentOnly,
+    shape: {
+      masterWeight: (raw.vault_shape?.masterWeight ?? 0),
+      thresholds: {
+        low: (raw.vault_shape?.thresholds?.low ?? 2),
+        med: (raw.vault_shape?.thresholds?.med ?? 2),
+        high: (raw.vault_shape?.thresholds?.high ?? 2),
+      },
+      maxSigners: (raw.vault_shape?.maxSigners ?? 3),
+    },
   };
 }
 
@@ -840,6 +854,54 @@ export async function start() {
       process.exit(1);
     }
     console.error(`paydlux mcp: WARNING — ${file} contains the human signing seeds${cfg.readOnly ? " (read-only mode: no buying tools exposed, acceptable)" : " — started anyway via --allow-legacy-vault"}. Run \`paydlux agent-config --file ${file}\` and point --file at the result, so this process never reads a human seed.`);
+  }
+  // P0.5: buy mode does not start on an UNVERIFIED vault. Every number that
+  // decides whether our spend can move — signers, weights, thresholds, the
+  // token's trustline — is read back from the chain and compared to the
+  // config BEFORE any tool exists to buy with. A stranger signer, a moved
+  // threshold, a config pointing at the other network's address: no tools,
+  // no buys, process exits. (The network itself is bound structurally: the
+  // account is loaded from the Horizon URL of the configured network, so an
+  // address from the other network does not exist and the load throws.)
+  if (!cfg.readOnly) {
+    let faults: string[] = [];
+    try {
+      const acc = await new Horizon.Server(cfg.network === "public"
+        ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org", { allowHttp: false })
+        .loadAccount(cfg.vault);
+      // A file can ADAPT the expectation to its own custody shape (a 2-of-2
+      // testnet fixture: master 1 + principal 1, thresholds 2) — it can NEVER
+      // LOWER the floor: every threshold ≥2, master below every threshold,
+      // exactly the named human keys as co-signers, at most maxSigners.
+      const sh = cfg.shape;
+      if (sh.thresholds.low < 2 || sh.thresholds.med < 2 || sh.thresholds.high < 2)
+        faults.push(`configured vault_shape thresholds ${JSON.stringify(sh.thresholds)} — the floor is 2/2/2 and the file cannot lower it`);
+      if (sh.masterWeight >= Math.min(sh.thresholds.low, sh.thresholds.med, sh.thresholds.high))
+        faults.push(`configured master weight ${sh.masterWeight} reaches a threshold — a seed-in-a-file must never act alone`);
+      if (faults.length === 0) faults = verifyVaultShape(acc, {
+        address: cfg.vault,
+        maxSigners: sh.maxSigners,
+        signers: {
+          [cfg.vault]: sh.masterWeight,
+          [cfg.principalPub]: 1, // a vault without the human's principal is not a Paydlux vault
+        },
+        // approver and agent are weight-1 WHEN PRESENT (2-of-2 vaults lawfully
+        // omit both on-chain); a present one at any other weight is a fault,
+        // and any signer outside this named set is a stranger — refused.
+        optional: { [cfg.agentPub]: 1, ...(cfg.approverPub ? { [cfg.approverPub]: 1 } : {}) },
+        thresholds: sh.thresholds,
+        token: (await vault(cfg)).token, // exactly the Asset the spend path will use — one source of truth
+      });
+    } catch (e) {
+      faults = [`vault ${cfg.vault} could not be verified on ${cfg.network}: ${(e as Error).message}`];
+    }
+    if (faults.length) {
+      console.error(`paydlux mcp: REFUSING to start — the on-chain vault does not match the config (${faults.length} fault(s)):`);
+      for (const f of faults) console.error(`  ✗ ${f}`);
+      console.error(`  Fix the vault or the config so they agree; buying mode will not run on a vault we cannot vouch for. ${HOME}`);
+      process.exit(1);
+    }
+    console.error(`paydlux mcp: vault ${cfg.vault} verified on-chain — expected signers, weights, thresholds ${cfg.shape.thresholds.low}/${cfg.shape.thresholds.med}/${cfg.shape.thresholds.high}, token trustline all match.`);
   }
   const server = buildServer(cfg);
   await server.connect(new StdioServerTransport());

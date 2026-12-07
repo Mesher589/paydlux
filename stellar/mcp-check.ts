@@ -14,7 +14,7 @@
 //
 // Run:  npx tsx stellar/mcp-check.ts
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -181,6 +181,33 @@ const roOut = spawnMcp(["--read-only"]);
 ok("legacy seed file still allowed read-only, loudly warned", !/REFUSING/.test(roOut) && /WARNING/.test(roOut) && /read-only mode/.test(roOut), roOut.slice(0, 200));
 const forced = spawnMcp(["--allow-legacy-vault"]);
 ok("--allow-legacy-vault overrides, with the warning still printed", !/REFUSING/.test(forced) && /WARNING/.test(forced) && /--allow-legacy-vault/.test(forced), forced.slice(0, 200));
+
+// ---- P0.5: the vault is vouched for ON-CHAIN before any tool exists ----
+// A config that disagrees with the chain cannot start a buyer. The two
+// corruptions below are copies of THIS run's fixture file with the claim
+// edited — the chain state is untouched, only what the file asserts about it.
+{
+  const base = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
+  const tamper = (name: string, shape: unknown) => {
+    const f = join(ROOT, `.mcp-check-${name}`);
+    writeFileSync(f, JSON.stringify({ ...base, vault_shape: shape }, null, 2));
+    chmodSync(f, 0o600);
+    return f;
+  };
+  const spawnFile = (file: string) => {
+    const r = spawnSync(TSX, [SERVER, "--file", file, "--allow-legacy-vault"], { cwd: ROOT, encoding: "utf8", input: "" });
+    return `${r.stdout ?? ""}${r.stderr ?? ""}`;
+  };
+  const clean = spawnFile(VAULT_FILE);
+  ok("buy mode verifies the vault on-chain before exposing any tool", /verified on-chain/.test(clean), clean.slice(0, 250) || "server started without verifying");
+  const wT = tamper("wtamper", { masterWeight: 0, thresholds: { low: 2, med: 2, high: 2 }, maxSigners: 3 });
+  const wOut = spawnFile(wT);
+  ok("a file claiming the WRONG master weight REFUSES to start", /REFUSING to start/.test(wOut) && /weight/.test(wOut), wOut.slice(0, 250) || "started anyway — the chain was never consulted");
+  const fT = tamper("lowfloor", { masterWeight: 1, thresholds: { low: 1, med: 1, high: 1 }, maxSigners: 9 });
+  const fOut = spawnFile(fT);
+  ok("a file trying to LOWER the 2/2/2 floor is refused before the chain is even asked", /REFUSING to start/.test(fOut) && /cannot lower it/.test(fOut), fOut.slice(0, 250));
+  for (const f of [wT, fT]) { try { rmSync(f); } catch { /* gone */ } }
+}
 
 console.log(fails ? `\n${fails} check(s) failed` : "\nall MCP checks passed");
 process.exit(fails ? 1 : 0);

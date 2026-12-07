@@ -17,6 +17,12 @@ import { createInterface } from "node:readline/promises";
 import { createServer } from "node:http";
 import { execSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync, chmodSync, statSync, realpathSync } from "node:fs";
+import { readKeyFile, writeKeyFileAtomic, assertKeyFileMode } from "./keyfile.ts";
+
+/** CLI-shaped key-file read: the ONE permission rule, reported through bad(). */
+function loadKeyJson(p: string): any {
+  try { return readKeyFile(p); } catch (e) { bad((e as Error).message); }
+}
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { Account, Keypair, Asset, Memo, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
@@ -82,9 +88,7 @@ export function loadVault(path = resolve(process.cwd(), arg("file") ?? VAULT_FIL
   // 2.2 (round-5): the comment always promised this; now the code does it too,
   // with the same rule as the MCP loader and agent-config. A key file another
   // user can read is already compromised — reading it here only adds a signer.
-  const mode = statSync(path).mode & 0o777;
-  if (mode & 0o077) bad(`${path} is readable/writable by others (mode ${mode.toString(8)}). Fix it first:  chmod 600 ${path}`);
-  const data = JSON.parse(readFileSync(path, "utf8"));
+  const data = loadKeyJson(path);
   if (!data.keys?.principal) bad(`${path} has no keys.principal — it is not a Paydlux vault file`);
   return { path, data };
 }
@@ -101,8 +105,7 @@ export function deskKeys(path: string, data: any) {
   if (!data.desk.portalKey) {
     data.desk.portalKey = newPortalKey();
     data.desk.createdAt = new Date().toISOString();
-    writeFileSync(path, JSON.stringify(data, null, 2));
-    chmodSync(path, 0o600);
+    writeKeyFileAtomic(path, data); // atomic + 0600 from the first byte (P0.5)
   }
   return data.desk.portalKey as string;
 }
@@ -139,8 +142,7 @@ export async function ensurePayee(path: string, data: any, vault: StellarVault) 
       bad(`${specified} does not hold ${vault.token.getCode()} yet, so a payment to it would be\n  rejected by the ledger (OP_NO_TRUST).\n\n  add a trustline for ${vault.token.getCode()} from ${vault.token.getIssuer()} to that account\n  (the exchange or wallet that owns it does this), or drop --payee and Paydlux will\n  create and manage a payee account for you.`);
     }
     data.payee = { address: specified, external: true };
-    writeFileSync(path, JSON.stringify(data, null, 2));
-    chmodSync(path, 0o600);
+    writeKeyFileAtomic(path, data); // atomic + 0600 from the first byte (P0.5)
     log(`payments land in your account ${specified}`);
     return specified;
   }
@@ -167,8 +169,7 @@ export async function ensurePayee(path: string, data: any, vault: StellarVault) 
   }
   if (!(await trusts(vault, kp.publicKey()))) await vault.trustToken(kp.publicKey(), "1000000", kp);
   data.payee = { address: kp.publicKey(), seed: kp.secret() };
-  writeFileSync(path, JSON.stringify(data, null, 2));
-  chmodSync(path, 0o600);
+  writeKeyFileAtomic(path, data); // atomic + 0600 from the first byte (P0.5)
   log(`payments land in ${kp.publicKey()}`);
   return kp.publicKey();
 }
@@ -193,8 +194,7 @@ async function switchToken(path: string, data: any, code: string) {
   log(`adding a USDC trustline to the vault…`);
   await vault.trustUsdc(Keypair.fromSecret(data.keys.principal), Keypair.fromSecret(data.keys.approver));
   data.token = { code: "USDC", issuer: USDC_ISSUER[network] };
-  writeFileSync(path, JSON.stringify(data, null, 2));
-  chmodSync(path, 0o600);
+  writeKeyFileAtomic(path, data); // atomic + 0600 from the first byte (P0.5)
   log("the vault now settles in Circle USDC");
 }
 
@@ -400,8 +400,7 @@ async function sell() {
         allowlist: p.allowlist ?? [], denylist: p.denylist ?? [],
         categories: p.categories ?? {}, payeeCategory: p.payeeCategory ?? {},
       };
-      writeFileSync(path, JSON.stringify(data, null, 2));
-      chmodSync(path, 0o600);
+      writeKeyFileAtomic(path, data); // atomic + 0600 from the first byte (P0.5)
       log(`rules saved to ${path}`);
     },
   });
@@ -547,7 +546,7 @@ ${flag("donate") ? `  donations  https://${DONATE_HOST}   (they pay YOU from THE
 async function demo() {
   const path = resolve(process.cwd(), arg("file") ?? VAULT_FILE_DEFAULT);
   if (!existsSync(path)) bad(`no vault here. Run:  paydlux setup`);
-  const data = JSON.parse(readFileSync(path, "utf8"));
+  const data = loadKeyJson(path);
   const network = (data.network ?? "testnet") as Network;
   const price = arg("price") ?? data.policy?.defaultPrice ?? "1";
   const ports = [
@@ -603,8 +602,7 @@ async function demo() {
       const want = spent + Math.max(10, Math.ceil(Number(price) * 10));
       if (daily < want) {
         data.policy = { ...(data.policy ?? {}), savedByOwner: true, dailyBudget: Math.ceil(want) };
-        writeFileSync(path, JSON.stringify(data, null, 2));
-        chmodSync(path, 0o600);
+        writeKeyFileAtomic(path, data); // atomic + 0600 from the first byte (P0.5)
         log(`today's spend is ${spent.toFixed(2)} of ${daily}; raised the daily budget to ${data.policy.dailyBudget} so the demo has room`);
         log(`  per-payment ceiling unchanged (${data.policy.maxPerPayment ?? "?"}) — that one is pinned into the signed transaction hash`);
       }
@@ -955,8 +953,7 @@ async function setup() {
     },
     explorer: `https://stellar.expert/explorer/${network === "public" ? "account" : "testnet/account"}/${vault.address}`,
   };
-  writeFileSync(file, JSON.stringify(data, null, 2));
-  chmodSync(file, 0o600);
+  writeKeyFileAtomic(file, data); // atomic + 0600 from the first byte (P0.5)
 
   console.log(`
 done.
@@ -1042,8 +1039,7 @@ phone link:  ${host}/phone/?k=${portalKey ?? "(run paydlux sell --tls first)"}
   }
   delete data.keys.approver;
   data.keys.approverRemovedAt = new Date().toISOString();
-  writeFileSync(path, JSON.stringify(data, null, 2));
-  chmodSync(path, 0o600);
+  writeKeyFileAtomic(path, data); // atomic + 0600 from the first byte (P0.5)
   console.log(`
 removed from ${path}. this machine can no longer approve anything by itself.
 sell with:  paydlux sell --split --tls
@@ -1459,7 +1455,7 @@ async function donate() {
   }
   const path = arg("file") ?? VAULT_FILE_DEFAULT;
   if (!existsSync(path)) bad(`no vault file at ${path}. Run: paydlux setup`);
-  const data = JSON.parse(readFileSync(path, "utf8"));
+  const data = loadKeyJson(path);
   const network: Network = data.network === "public" ? "public" : "testnet";
 
   // Public fields only. If this file ever gains a field this code needs a seed
@@ -1572,7 +1568,7 @@ async function checkTargetUrl(url: string) {
   }
   const path = arg("file") ?? VAULT_FILE_DEFAULT;
   if (!existsSync(path)) bad(`no vault file at ${path}. Run: paydlux setup`);
-  const data = JSON.parse(readFileSync(path, "utf8"));
+  const data = loadKeyJson(path);
   if (data.network !== "public") {
     bad("check.paydlux.com settles in MAINNET money, and this file is a testnet vault.\n"
       + "  Point --file at your mainnet vault, or make one: paydlux setup --mainnet");
@@ -1651,7 +1647,7 @@ async function check() {
   }
   const path = arg("file") ?? VAULT_FILE_DEFAULT;
   if (!existsSync(path)) bad(`no vault file at ${path}. Run: paydlux setup`);
-  const data = JSON.parse(readFileSync(path, "utf8"));
+  const data = loadKeyJson(path);
   const network: Network = data.network === "public" ? "public" : "testnet";
   const vaultAddress: string = typeof data.vault === "string"
     ? data.vault
@@ -1744,9 +1740,7 @@ function agentConfig() {
   const src = arg("file") ?? "./paydlux-vault.json";
   const out = arg("out") ?? src.replace(/\.json$/, "").replace(/vault$/, "") + "agent.json";
   if (!existsSync(src)) bad(`no vault file at ${src}`);
-  const mode = statSync(src).mode & 0o777;
-  if (mode & 0o077) bad(`${src} is readable by others (${mode.toString(8)}). Run: chmod 600 ${src}`);
-  const raw = JSON.parse(readFileSync(src, "utf8"));
+  const raw = loadKeyJson(src);
   if (!raw.keys?.agent) bad(`${src} has no keys.agent`);
   if (!raw.keys?.principal) bad(`${src} has no keys.principal — is it already an agent config?`);
   const pub = (seed: string) => Keypair.fromSecret(seed).publicKey();
@@ -1764,8 +1758,7 @@ function agentConfig() {
     },
     keys: { agent: raw.keys.agent },
   };
-  writeFileSync(out, JSON.stringify(cfg, null, 2));
-  chmodSync(out, 0o600);
+  writeKeyFileAtomic(out, cfg); // atomic + 0600 from the first byte (P0.5)
   console.log(`agent config written to ${out} (0600).`);
   console.log(`  it holds: the agent seed, and public keys for the human signers. Nothing else.`);
   console.log(`  run the MCP server with: paydlux mcp --file ${out}`);

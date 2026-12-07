@@ -14,7 +14,8 @@
 // address the door names does not exist on the test ledger — an error message
 // that reads like a broken door when the test itself is on the wrong network.
 import { Account, Asset, Keypair, Memo, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readKeyFile } from "./keyfile.ts";
 import { passphrase, type Network } from "./vault.ts";
 
 const BASE = process.argv[2] ?? "https://donate.paydlux.com";
@@ -23,7 +24,7 @@ if (!existsSync(FILE)) {
   console.error(`no vault file at ${FILE}. For the mainnet door use: paydlux-mainnet.json`);
   process.exit(1);
 }
-const data = JSON.parse(readFileSync(FILE, "utf8"));
+const data = readKeyFile(FILE);
 const network = (data.network ?? "testnet") as Network;
 const horizon = network === "public" ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org";
 

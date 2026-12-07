@@ -22,7 +22,8 @@ async function main() {
     console.error(`no vault file at ${VAULT_FILE}. Nothing was written.`);
     process.exit(1);
   }
-  const data = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
+  const { readKeyFile } = await import("./keyfile.ts");
+  const data = readKeyFile(VAULT_FILE);
   const address: string = typeof data.vault === "string" ? data.vault : data.vault?.address;
   const network = data.network === "public" ? "public" : "testnet";
 
