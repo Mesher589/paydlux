@@ -51,6 +51,10 @@ jobs:
         run: npx tsx stellar/store-backup-check.ts
       - name: portal XSS hardening (P1.2)
         run: npx tsx stellar/xss-check.ts
+      - name: capability registry — issue/revoke/expire, fail-closed (P1.2)
+        run: npx tsx stellar/caps-check.ts
+      - name: live portal gate — hot revocation, CSP, cookies, CSRF (P1.2)
+        run: npx tsx stellar/portal-check.ts
       - name: XDR decoder (the phone's word must be the chain's word)
         run: npx tsx phone-app/xdr-check.ts
       - name: phone desk app + ledger split (display matches signing)

@@ -19,6 +19,7 @@ import { TransactionBuilder } from "@stellar/stellar-sdk";
 import { passphrase } from "./vault.ts";
 import type { StellarVault } from "./vault.ts";
 import type { PolicyEngine, Policy } from "./policy.ts";
+import { checkCap } from "./caps.ts";
 import { DEFAULT_POLICY, normalizeCategory } from "./policy.ts";
 import { portalPage, rulesPage } from "./portal.ts";
 import {
@@ -90,6 +91,12 @@ const readPortalFile = (name: string) => readStatic(PORTAL_DIR, name, "portal ap
 /** A portal link is a capability: whoever holds it can approve. So it is long,
  *  random, and compared without leaking timing. */
 export function newPortalKey() { return randomBytes(16).toString("base64url"); }
+
+// P1.2: the static portalKey was the whole gate — one secret, everyone who
+// ever saw a link held it forever. caps.ts turns it into a registry of
+// individually revocable, optionally-expiring capabilities. The legacy secret
+// is imported as row "legacy", so old links keep working until they are
+// explicitly revoked — rotation without stranding anyone mid-decision.
 
 /**
  * Check that a signature the phone sent back belongs to THIS payment.
@@ -286,6 +293,15 @@ export type DeskConfig = {
   /** If set, the portal and its actions require this key in the URL.
    *  Required before putting the desk on any public URL. */
   portalKey?: string;
+  /**
+   * P1.2: path to the capability registry (see stellar/caps.ts). When set,
+   * the registry is the authority: a presented link must match a live row,
+   * read FRESH on every request — revoking is instant, no restart. The file
+   * being absent means no capability is live: fail-closed, the desk serves
+   * 403 to everything rather than fall back to some older secret nobody
+   * meant to keep.
+   */
+  capsFile?: string;
   /**
    * The hostname this desk is served on, e.g. "desk.paydlux.com". When set, the
    * desk answers ONLY requests for that Host. A named Cloudflare tunnel gives
@@ -894,9 +910,9 @@ export class ApprovalDesk {
     // startup refusal rather than a runtime one because the dangerous case is
     // forgetting a flag: a public desk with no portal key is an open approval
     // button, and it would otherwise start up looking completely healthy.
-    if (this.cfg.publicHost && !this.cfg.portalKey) {
+    if (this.cfg.publicHost && !this.cfg.portalKey && !this.cfg.capsFile) {
       throw new Error(
-        "a desk served on " + this.cfg.publicHost + " needs a portalKey; " +
+        "a desk served on " + this.cfg.publicHost + " needs a portalKey (or capsFile); " +
         "refusing to start an ungated approval desk");
     }
     const srv = createServer(async (req, res) => {
@@ -1019,14 +1035,29 @@ export class ApprovalDesk {
       // own code and shows a blank form. HttpOnly + SameSite=Strict + Secure
       // keeps it out of the DOM and off any cross-site request.
       const presented = url.searchParams.get("k") ?? cookieOf(req, "pd_portal");
-      if (this.cfg.portalKey && !same(presented ?? "", this.cfg.portalKey)) {
+      // P1.2: with a capability registry configured, IT is the authority —
+      // read fresh on every request, so a revocation lands mid-click. The
+      // registry refusing (no rows, revoked, expired, unreadable) refuses the
+      // request: a registry that cannot vouch must never be vouched for.
+      if (this.cfg.capsFile !== undefined) {
+        const chk = checkCap(this.cfg.capsFile, presented);
+        if (!chk.ok) {
+          if (/unreadable|malformed/.test(chk.reason ?? "")) {
+            console.error(`[desk] ALERT — capability registry unusable, portal rejecting everything: ${chk.reason}`);
+          }
+          res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+          res.end("403 — this approval link was never issued or has been rotated.");
+          return;
+        }
+      } else if (this.cfg.portalKey && !same(presented ?? "", this.cfg.portalKey)) {
         res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
         res.end("403 — this approval link was never issued or has been rotated.");
         return;
       }
-      if (this.cfg.portalKey && url.searchParams.get("k") !== null) {
+      const gated = this.cfg.capsFile !== undefined || this.cfg.portalKey !== undefined;
+      if (gated && presented && url.searchParams.get("k") !== null) {
         res.setHeader("set-cookie",
-          `pd_portal=${this.cfg.portalKey}; Path=/; HttpOnly; SameSite=Strict; ` +
+          `pd_portal=${presented}; Path=/; HttpOnly; SameSite=Strict; ` +
           `Secure; Max-Age=${12 * 3600}`);
       }
       const qs = url.search;
@@ -1088,7 +1119,7 @@ export class ApprovalDesk {
           const policy = this.applyRules(action, form);
           this.rulesSavedAt = Date.now();
           this.cfg.onPolicyChange?.(policy);
-          res.writeHead(303, { location: "/rules" + (this.cfg.portalKey ? `?k=${encodeURIComponent(this.cfg.portalKey)}` : "") });
+          res.writeHead(303, { location: "/rules" + (presented ? `?k=${encodeURIComponent(presented)}` : "") });
           res.end();
           return;
         }

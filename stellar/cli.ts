@@ -29,6 +29,7 @@ import { Account, Keypair, Asset, Memo, Networks, Operation, TransactionBuilder 
 import { StellarVault, USDC_ISSUER, passphrase, type Network } from "./vault.ts";
 import { Gateway } from "./gateway.ts";
 import { newPortalKey } from "./desk.ts";
+import { capsPathFor, issueCap, listCaps, migrateLegacyPortalKey, revokeCap, describeCap } from "./caps.ts";
 import { PolicyEngine } from "./policy.ts";
 import { PUBLIC_HOST, TUNNEL_NAME, runTunnel, tunnelLive, tunnelProblem, tunnelRunning, tunnelServes } from "./tunnel.ts";
 import { DEMO_HOST, DEMO_ROUTE, startDemo } from "./showcase.ts";
@@ -345,6 +346,13 @@ async function sell() {
   }
 
   const portalKey = deskKeys(path, data);
+  // P1.2: the approval link is no longer one eternal secret. The registry
+  // lives beside the seller config; the existing static key is imported as
+  // row "legacy", so links already in the wild keep working until they are
+  // explicitly revoked. From here on the registry is the only authority:
+  // `paydlux caps issue | list | revoke`, and the desk notices instantly.
+  const capsFile = capsPathFor(path);
+  if (listCaps(capsFile).length === 0) migrateLegacyPortalKey(capsFile, portalKey);
   const publicHost = tls ? PUBLIC_HOST : (arg("host") ?? undefined);
   const deskPort = Number(arg("desk") ?? 4022);
   const gwPort = Number(arg("port") ?? 4021);
@@ -372,6 +380,7 @@ async function sell() {
     split,
     agentSeed: keys.agent,
     portalKey,
+    capsFile,
     publicHost,
     agentKeys: [pub(keys.agent)],
     routes: [
@@ -1386,6 +1395,10 @@ const HELP = `paydlux — get paid by AI agents, with a human in the loop.
       list what is locked for your vault, release one order, or take a buyer's
       money back. Release needs both human keys; on a --split vault it prints
       the challenge for your phone and stops there.
+  paydlux caps  [list | issue [--label x] [--ttl-days N] | revoke <ID>]
+      the approval links as revocable capabilities: each issued link is its
+      own row; revoking kills it on the desk's next request, no restart.
+      (--file picks the seller config; the registry lives beside it.)
   paydlux check <url> [--pay] [--file ./paydlux-vault.json]
       before your agent pays a stranger's 402 endpoint: ask shows what a
       verified check costs; --pay runs our probe and prints the verdict
@@ -1710,6 +1723,49 @@ async function check() {
   if (tls && !live) log(`https://${CHECK_HOST} is not answering yet. ${tunnelServes(CHECK_HOST) ? "Give the tunnel a few seconds." : `The tunnel does not route ${CHECK_HOST} — add it to ~/.cloudflared/config.yml pointing at 127.0.0.1:${cPort}, then run: cloudflared tunnel route dns paydlux-desk ${CHECK_HOST}`}`);
 }
 
+// P1.2: the approval links, as a registry of revocable capabilities.
+// `paydlux sell` migrates the old static portal key into this registry as
+// row "legacy" — so an existing link keeps working until you revoke it, and
+// rotation never strands a seller mid-decision (issue the new one first,
+// then revoke the old). Revocation is read fresh per request: the desk
+// notices the instant you revoke, restart-free.
+async function capsCmd() {
+  const sub = process.argv[3];
+  const path = resolve(process.cwd(), arg("file") ?? VAULT_FILE_DEFAULT);
+  const file = capsPathFor(path);
+  if (sub === "list" || !sub) {
+    const rows = listCaps(file);
+    if (!rows.length) {
+      console.log(`no capabilities yet (${file}).\n  they appear the first time you run \`paydlux sell\`, or mint one now: paydlux caps issue`);
+      return;
+    }
+    for (const r of rows) console.log("  " + describeCap(r));
+    return;
+  }
+  if (sub === "issue") {
+    if (!existsSync(path)) bad(`no seller config at ${path} — run this where paydlux sell runs, or pass --file`);
+    const ttl = arg("ttl-days") !== undefined ? Number(arg("ttl-days")) : undefined;
+    if (ttl !== undefined && !(ttl > 0)) bad("--ttl-days must be a positive number");
+    const c = issueCap(file, { label: arg("label") ?? "cli-issued", ttlDays: ttl });
+    console.log(`capability ${c.id} issued.`);
+    console.log(`  approvals  <desk-url>/?k=${c.secret}`);
+    console.log(`  phone      <desk-url>/phone/?k=${c.secret}`);
+    console.log(c.expiresAt
+      ? `  this link dies by itself at ${new Date(c.expiresAt).toISOString()}`
+      : "  this link lives until you revoke it: paydlux caps revoke " + c.id);
+    console.log("a running desk picks it up on the next request — no restart.");
+    return;
+  }
+  if (sub === "revoke") {
+    const id = process.argv[4];
+    if (!id) bad("usage: paydlux caps revoke <id>   (ids: paydlux caps list)");
+    if (!revokeCap(file, id)) bad(`no capability "${id}" in ${file} — ids: paydlux caps list`);
+    console.log(`capability ${id} revoked. The link 403s on the desk's next request; a running desk notices without restarting.`);
+    return;
+  }
+  bad("usage: paydlux caps [list|issue [--label x] [--ttl-days n]|revoke <id>] [--file <config>]");
+}
+
 export async function main() {
   const cmd = process.argv[2];
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") { console.log(HELP); return; }
@@ -1723,6 +1779,7 @@ export async function main() {
   if (cmd === "withdraw") return withdraw();
   if (cmd === "usdc") return usdc();
   if (cmd === "escrow") return escrow();
+  if (cmd === "caps") return capsCmd();
   if (cmd === "mcp") return startMcp();
   if (cmd === "agent-config") return agentConfig();
   bad(`unknown command "${cmd}".\n\n${HELP}`);

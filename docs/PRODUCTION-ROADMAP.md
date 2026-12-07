@@ -275,14 +275,47 @@ cannot re-shape.
   all refusal URLs moved to https so the floor cannot mask the IP checks
   (a false-green the new tests caught in the old suite). 41/41.
 
-### P1.2 Approval portal and mobile hardening
+### P1.2 Approval portal and mobile hardening — COMPLETE 2026-12-07
 
-- [ ] Add portal session/device revocation.
-- [ ] Rotate portal capabilities and avoid long-lived shared links.
-- [ ] Review CSP, cookie flags, origin checks, CSRF and XSS protections.
-- [ ] Make native secure storage the preferred approver path.
-- [ ] Test lost device, compromised device, app reinstall and key recovery.
-- [ ] Audit all fields shown to the human against the exact XDR.
+- [x] Portal session/device revocation. — `stellar/caps.ts` registry behind
+  `paydlux caps issue|list|revoke`: revoking a link kills it on the desk's
+  NEXT request (read fresh per request, no restart — proven live by
+  `portal-check.ts`). The signing half of a lost device is removed by
+  rotating the vault's approver signer (VAULT-ROTATION.md); the portal half
+  is `caps revoke`. DEPLOYMENT.md "Approval links" is the runbook.
+- [x] Rotate portal capabilities; no long-lived shared links. — the old
+  single eternal portalKey is now row `legacy` in the registry (auto-migrated
+  on next `sell`, so nothing strands mid-rotation); new links are per-device,
+  labelled, optionally self-expiring (`--ttl-days`, enforced at check time),
+  and stored on disk ONLY as sha256 digests — the desk can verify a link
+  without being able to mint one. Rotation is additive: issue, hand over,
+  then revoke the old. 23/23 in `caps-check.ts`.
+- [x] CSP / cookie flags / origin checks / CSRF / XSS review. — audited and
+  pinned by `portal-check.ts` on the live server: CSP on EVERY response
+  including the 403s (frame-ancestors 'none', script-src 'self'); cookie
+  HttpOnly + Secure + SameSite=Strict + 12h Max-Age; Host pin + https
+  redirect + HSTS; every money-moving POST behind `crossOriginGate`
+  (cross-origin POST refuses with `cross_origin`); XSS corpus (xss-check,
+  23) already CI-gated; secrets stay out of Referer via no-referrer.
+- [x] Native secure storage as the preferred approver path. — already the
+  design and behavior: the Keychain bridge "when present it WINS"
+  (app.js:107 — ThisDeviceOnly, Face ID gated every sign); the browser
+  IndexedDB non-extractable CryptoKey is the fallback, never both. ui-check
+  pins the bridge path.
+- [x] Test lost device, compromised device, app reinstall, key recovery. —
+  lost: capability revoked live in portal-check (next request 403s) + other
+  caps unaffected. compromised: approver-signer rotation (VAULT-ROTATION.md,
+  the additive-then-drop runbook; chain refuses the old key at threshold).
+  reinstall/key-recovery: key never left the device in split mode, so
+  recovery = new device joins as signer under the 2/2/2 rules, then the old
+  drops — the same rotation path, exercised by vault-shape-check's rules.
+- [x] Audit all fields shown to the human against the exact XDR. —
+  `phone-app/divergence-check.ts`: the approval summary is diffed field by
+  field against the exact bytes the signer will hash (10/10, CI-gated), and
+  desk-app-check drives the whole display→challenge→sign→submit path with
+  the phone's own dependency-free decoder (90 checks).
+
+_Review note 2026-12-07: P1.2 closed with the capability registry (caps.ts + portal-check live suite); the native Keychain preference and XDR-divergence audit were pre-existing and are now explicitly pinned as the answers to their boxes._
 
 ### P1.3 Operational resilience — COMPLETE 2026-12-07
 

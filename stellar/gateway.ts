@@ -73,6 +73,8 @@ export type GatewayConfig = {
   deskPort?: number;
   /** gate the approval portal behind a single unguessable link */
   portalKey?: string;
+  /** Path to the revocable approval-link registry (see DeskConfig.capsFile). */
+  capsFile?: string;
   /** hostname the desk is publicly served on; pins the Host header. See DeskConfig. */
   publicHost?: string,
   /** how long a human gets to decide before the parked payment's tx is dead */
@@ -136,6 +138,7 @@ export class Gateway {
       approver: cfg.approver,
       port: cfg.deskPort ?? 4022,
       portalKey: cfg.portalKey,
+      capsFile: cfg.capsFile,
       split: cfg.split,
       agentSeed: cfg.agentSeed,
       publicHost: cfg.publicHost,

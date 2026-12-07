@@ -79,6 +79,32 @@ JSON-RPC. Three greps cover operations:
 - `grep 'REFUSING'` — boot-time refusals (policy, vault mismatch, legacy
   seeds): the server that refuses to start is working correctly.
 
+## Approval links: issue, rotate, revoke (P1.2)
+
+The approval link IS a capability: whoever holds it can approve money. It is
+no longer one eternal secret. `paydlux sell` keeps a registry beside the
+seller config (`paydlux-vault.json.caps.json`, 0600, secrets stored ONLY as
+digests — the desk can verify a link but cannot mint one from its own disk):
+
+- `paydlux caps list` — every link ever issued: live, revoked (dated
+  tombstone), or expired.
+- `paydlux caps issue --label "sebastian's iphone" --ttl-days 90` — mint a
+  link. The secret prints ONCE; the desk accepts it on its next request.
+- `paydlux caps revoke <id>` — that link 403s on the desk's NEXT request.
+  No restart, no cache. The registry is read fresh per request; a registry
+  that cannot be read refuses EVERYTHING and raises an ALERT line (absence
+  of readable proof is never proof of authority).
+
+**Lost phone:** revoke its capability — portal access dies instantly. The
+signing key itself lives on the phone (Keychain, `ThisDeviceOnly`), so a
+stolen approver key is removed by rotating the vault's approver signer:
+`docs/VAULT-ROTATION.md`. Both halves of "device lost" are covered; neither
+requires trusting the device again.
+**Rotate without drama:** issue the new link, hand it over, THEN revoke the
+old — the overlap is a second, so a seller is never mid-decision with a dead
+link. The pre-P1.2 static key auto-migrated as capability `legacy`; revoke
+it once every approver holds a named link.
+
 ## Key rotation
 
 See `docs/VAULT-ROTATION.md` — invariants, additive-then-drop rotation,
