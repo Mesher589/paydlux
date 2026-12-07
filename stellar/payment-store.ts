@@ -150,13 +150,18 @@ export class PaymentStore {
     this.db.prepare("UPDATE payments SET handle=?, status_url=?, updated_at=? WHERE id=?").run(handle ?? null, statusUrl ?? null, Date.now(), paymentId);
     this.db.prepare("UPDATE reservations SET state='parked', expires_at=NULL WHERE payment_id=? AND state='held'").run(paymentId);
   }
-  /** Decision arrived: a fresh grace TTL starts; ledger takes over after it. */
-  decide(handle: string, graceMs: number, outcome: PayState) {
+  /** Decision arrived: a fresh grace TTL starts; ledger takes over after it.
+   *  "SUBMITTED" is the honest outcome when the SELLER reports a tx hash:
+   *  the hash is a claim, so the row lands in SUBMITTED carrying it, and
+   *  CONFIRMED comes only from reconcileStore — proof from the ledger. */
+  decide(handle: string, graceMs: number, outcome: PayState, txHash?: string) {
     const p = this.db.prepare("SELECT r.id rid, p.id pid FROM payments p JOIN reservations r ON r.payment_id=p.id WHERE p.handle=? AND r.state IN ('held','parked')").get(handle) as any;
     if (!p) return false;
     this.db.prepare("UPDATE reservations SET state='decided', expires_at=? WHERE id=?").run(Date.now() + graceMs, p.rid);
     if (outcome === "CONFIRMED" || outcome === "DENIED" || outcome === "FAILED_DEFINITIVE")
       this.db.prepare(`UPDATE payments SET state=?, updated_at=? WHERE id=? AND state IN ('AWAITING_APPROVAL','SUBMITTED','UNKNOWN')`).run(outcome, Date.now(), p.pid);
+    else if (outcome === "SUBMITTED")
+      this.db.prepare(`UPDATE payments SET state='SUBMITTED', tx_hash=?, updated_at=? WHERE id=? AND state='AWAITING_APPROVAL'`).run(txHash ?? null, Date.now(), p.pid);
     return true;
   }
   release(reservationId: string) {
@@ -184,7 +189,23 @@ export class PaymentStore {
        FROM payments p JOIN reservations r ON r.payment_id=p.id
        WHERE r.state IN ('held','parked') AND p.state IN ${OPEN_SQL} AND p.handle IS NOT NULL`).all(...OPEN_STATES) as unknown as { handle: string; statusUrl: string | null; account: string; amount: number }[];
   }
+  /**
+   * The COMPLETE startup set: every open payment with a live reservation,
+   * parked or not, handle present or not. recoverParked()'s `handle IS NOT
+   * NULL` filter was a hole: a crash between beginBuy (reservation written)
+   * and setHandle left a durable hold that no restart ever restored, so the
+   * in-memory book under-counted and the budget re-admitted the money. The
+   * restart must see what the dead process still owed — full stop.
+   */
+  recoverOpen(): { paymentId: string; reservationId: number; handle: string | null; statusUrl: string | null; account: string; amount: number }[] {
+    return this.db.prepare(
+      `SELECT p.id paymentId, r.id reservationId, p.handle handle, p.status_url statusUrl, r.account account, r.amount amount
+       FROM payments p JOIN reservations r ON r.payment_id=p.id
+       WHERE r.state IN ('held','parked') AND p.state IN ${OPEN_SQL}`).all(...OPEN_STATES) as unknown as
+       { paymentId: string; reservationId: number; handle: string | null; statusUrl: string | null; account: string; amount: number }[];
+  }
   findByIdem(key: string): PaymentRow | undefined { return this.db.prepare("SELECT * FROM payments WHERE idem_key=?").get(key) as any; }
+  get(id: string): PaymentRow | undefined { return this.db.prepare("SELECT * FROM payments WHERE id=?").get(id) as any; }
   /** Rows a reconciliation engine must resolve: submitted/unknown with a hash. */
   /** P1.3: parked (waiting on a human) payments older than the cutoff —
    *  the stale-approval alert's query. */
@@ -216,11 +237,30 @@ export async function reconcileStore(
     if (!p.tx_hash) continue; // no hash to prove with: hold stays (correctly) until the ledger tells us
     try {
       const r = await fetchFn(`${base}/transactions/${p.tx_hash}`);
-      if (r.ok) {
-        if (store.transition(p.id, "CONFIRMED", ["SUBMITTED", "UNKNOWN"], { tx_hash: p.tx_hash })) {
-          store.releaseForPayment(p.id); // the ledger counts it now; the provisional hold's job is done
-          settled.push(p.id);
-        }
+      if (!r.ok) continue; // absence changes nothing (see above)
+      // Existence alone is not settlement: a fabricated or recycled hash is a
+      // real transaction. The ledger must show THIS payment — from our
+      // account, this amount, this asset, in a transaction that SUCCEEDED.
+      // Without the money's identity there is nothing to match against;
+      // hold (never confirm) rather than trust a bare hash.
+      const body = await r.json().catch(() => null) as any;
+      if (!body || body.successful === false) continue;
+      if (p.account === null || p.amount === null || p.asset === null) continue;
+      const ops = await fetchFn(`${base}/transactions/${p.tx_hash}/operations?limit=200`);
+      if (!ops.ok) continue; // cannot see the money's identity: hold, never guess
+      const records = ((await ops.json().catch(() => null)) as any)?._embedded?.records ?? [];
+      const code = String(p.asset).split(":")[0];
+      const issuer = String(p.asset).split(":")[1];
+      const matches = records.some((o: any) =>
+        (o.type === "payment" || o.type === "clawback" || o.type === "path_payment_strict_receive" || o.type === "path_payment_strict_send") &&
+        (o.from ?? o.source_account) === p.account &&
+        Math.abs(Number(o.amount ?? o.num ?? NaN) - Number(p.amount)) < 1e-7 &&
+        (code === "XLM" && o.asset_type === "native" ||
+         (o.asset_code === code && (issuer === undefined || o.asset_issuer === issuer))));
+      if (!matches) continue; // the hash names something, just not OUR payment
+      if (store.transition(p.id, "CONFIRMED", ["SUBMITTED", "UNKNOWN"], { tx_hash: p.tx_hash })) {
+        store.releaseForPayment(p.id); // the ledger counts it now; the provisional hold's job is done
+        settled.push(p.id);
       }
     } catch { /* unreachable ledger is a reason to HOLD, never to guess */ }
   }

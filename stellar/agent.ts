@@ -228,7 +228,9 @@ export class PaydluxAgent {
           order: j.order, escrow: j.escrow,
           // The buyer's protection, spelled out: until escrow.refundUntil this
           // money is still claimable back by the buyer, no seller consent needed.
-          tx: j.escrow?.lockTx,
+          // The hash we report is OUR OWN submitted lock transaction — never the
+          // seller's echo of it (audit round-2: seller-reported hashes are claims).
+          tx: locked.txHash ?? j.escrow?.lockTx,
         };
       }
       return { ok: false, status: retry.status, reason: j.reason ?? "escrow refused", requirements: reqs, order: orderId };

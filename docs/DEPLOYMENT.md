@@ -49,7 +49,11 @@ The entire money-memory is the state DB file. Recipe:
 2. Restoring is pointing `PAYDLUX_STATE_DB` at the copy and starting. The
    server re-seeds parked approvals, re-holds their budget, and the hourly
    ledger reconciliation reconciles everything `SUBMITTED`/`UNKNOWN` against
-   the chain — the ledger, not the file, is the final word.
+   the chain — the ledger, not the file, is the final word. The restart
+   re-seed covers EVERY open reservation, including one whose approval handle
+   was never written (crash mid-buy). Since 0.1.34 a buy-capable `paydlux mcp`
+   REFUSES to start without `PAYDLUX_STATE_DB` at all;
+   `PAYDLUX_INSECURE_STATE=1` exists only as a loud, unsupported exception.
 3. Back up before, not after, every upgrade and every vault rotation.
 
 ## Upgrade, rollback

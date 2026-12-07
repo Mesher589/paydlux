@@ -74,3 +74,14 @@ item; a short "how we tried to break it" appendix suitable for publication.
 Payment possible in XLM or USDC via the paydlux flow itself (eat our own
 dog food — a review invoice can be an x402 endpoint). Disclosure: private
 first, 90 days or fix-merge, whichever earlier. Public credit welcome.
+
+## Response log (maintained by the maintainers)
+
+- 2026-12-07 — A second review pass on `0.1.33` (static, source inspection)
+  reported two P0s and two P1s on the BUY side: incomplete recovery of
+  non-parked reservations; seller-reported tx hashes treated as confirmation;
+  durable storage optional in buy mode; documentation overstating atomic
+  budget enforcement. All four confirmed against the code and closed in
+  `0.1.34` with adversarial suites (roadmap P0.7; release notes in
+  `docs/RELEASES.md`). Not accepted as closed by this repo alone: an
+  independent re-test of those suites remains exactly as mandatory as before.

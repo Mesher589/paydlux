@@ -409,12 +409,12 @@ export function buildServer(cfg: Cfg): McpServer {
     try { store = new PaymentStore(storePath); }
     catch (e) { console.error(`paydlux mcp: PAYDLUX_STATE_DB=${storePath} refused to open — ${(e as Error).message}`); process.exit(1); }
     let reseeded = 0;
-    for (const p of store.recoverParked()) {
+    for (const p of store.recoverOpen()) {
       const id = book.tryReserve(p.account, p.amount, Number.MAX_SAFE_INTEGER); // already-authorized holds, not new spend
-      if (id !== null) { book.park(id, p.handle); reseeded++; }
-      rememberStatus(p.handle, p.statusUrl);
+      if (id !== null) { if (p.handle) book.park(id, p.handle); reseeded++; }
+      if (p.handle) rememberStatus(p.handle, p.statusUrl);
     }
-    if (reseeded) console.error(`paydlux mcp: recovered ${reseeded} parked payment(s) from ${storePath}; their budget stays held until decided.`);
+    if (reseeded) console.error(`paydlux mcp: recovered ${reseeded} open payment(s) from ${storePath}; their budget stays held until decided.`);
     // P0.3/P1.3: ask the LEDGER about every submitted/unknown payment at boot
     // and hourly after — proof settles holds; silence never releases them.
     // P1.3: a failed ledger scan is an ALERT, not a shrug — holds stand
@@ -439,7 +439,16 @@ export function buildServer(cfg: Cfg): McpServer {
     }, 3_600_000);
     alerter.unref?.();
   } else if (!cfg.readOnly) {
-    console.error(`paydlux mcp: WARNING — no PAYDLUX_STATE_DB: reservations and approvals live only in RAM; a restart drops them (roadmap P0.1). Set PAYDLUX_STATE_DB=<path> for durable state.`);
+    // P1 (audit round-2): buy mode without durable state is refused, not
+    // warned. A restart that silently erases live reservations lets the
+    // budget re-admit money that is already committed — the exact failure
+    // the store exists to prevent, dressed up as a log line. Reading,
+    // reporting and the desk stay available; buying needs durable state.
+    if (process.env.PAYDLUX_INSECURE_STATE !== "1") {
+      console.error(`paydlux mcp: REFUSING to expose buy tools without PAYDLUX_STATE_DB — reservations that die with the process are not reservations. Set PAYDLUX_STATE_DB=<path> (see docs/DEPLOYMENT.md), or PAYDLUX_INSECURE_STATE=1 for a deliberate, RAM-only exception.`);
+      process.exit(1);
+    }
+    console.error(`paydlux mcp: ALERT — PAYDLUX_INSECURE_STATE=1: reservations and approvals live only in RAM; a restart drops them (roadmap P0.1). This is the explicit opt-out, not the supported mode.`);
   }
   const server = new McpServer(
     {
@@ -727,10 +736,21 @@ export function buildServer(cfg: Cfg): McpServer {
       // failures into permanent holds.
       if (store && dctxRef.v) {
         if (res.ok && res.tx) {
-          store.transition(dctxRef.v!.paymentId, "SUBMITTED", ["RECEIVED", "VALIDATED", "RESERVED"]);
-          store.transition(dctxRef.v!.paymentId, "CONFIRMED", ["SUBMITTED"], { tx_hash: String(res.tx) });
-          store.release(dctxRef.v!.reservationId);
-          auditFor(dctxRef.v!.paymentId)("buy.settled", { txHash: String(res.tx) }); // ledger now counts it; the provisional hold's job is done
+          // The seller's tx hash is a CLAIM, never proof — verify-or-lose,
+          // the buyer's side. Record it as SUBMITTED, ask the ledger right
+          // now (existence + success + the payment's own identity: from us,
+          // this amount, this asset), and let only that settle the hold.
+          // An unverifiable claim stays SUBMITTED: held, reconciled hourly,
+          // never CONFIRMED on someone's word.
+          store.transition(dctxRef.v!.paymentId, "SUBMITTED", ["RECEIVED", "VALIDATED", "RESERVED"], { tx_hash: String(res.tx) });
+          try { await reconcileStore(store, cfg.network as "public" | "testnet"); }
+          catch (e) { console.error(`paydlux mcp: ALERT — settlement reconcile failed: ${(e as Error).message}`); }
+          if (store.get(dctxRef.v!.paymentId)?.state === "CONFIRMED") {
+            book.release(held);
+            auditFor(dctxRef.v!.paymentId)("buy.settled", { txHash: String(res.tx) }); // ledger proof; the provisional hold's job is done
+          } else {
+            auditFor(dctxRef.v!.paymentId)("buy.unverified", { txHash: String(res.tx).slice(0, 80) }); // ledger has not confirmed it: hold stays
+          }
         } else if (res.ok) {
           // 200 but no tx to prove settlement: the ledger decides, not the seller.
           store.transition(dctxRef.v!.paymentId, "UNKNOWN", ["RECEIVED", "VALIDATED", "RESERVED"]);
@@ -808,12 +828,17 @@ export function buildServer(cfg: Cfg): McpServer {
       // shortly, never instantly, because settlement can trail the report.
       if (handle) book.decide(handle);
       // Durable mirror: the same decision closes the store row. Approved
-      // (a record carrying a tx is the only proof we accept) settles toward
-      // CONFIRMED; anything else reported as definitive is DENIED. Grace on
-      // both, because settlement can trail the seller's report either way.
+      // lands in SUBMITTED carrying the seller's claimed hash — CONFIRMED is
+      // the LEDGER's answer (reconcileStore: successful tx, payment from us,
+      // this amount, this asset), never the seller's. Anything reported as
+      // definitive without money is DENIED. Grace on both, because settlement
+      // can trail the seller's report either way.
       if (store && handle) {
-        const hasTx = !!(rec as any)?.tx || !!(rec as any)?.tx_hash || !!(rec as any)?.transaction;
-        store.decide(handle, hasTx ? 600_000 : 300_000, hasTx ? "CONFIRMED" : "DENIED");
+        const claimed = (rec as any)?.tx ?? (rec as any)?.tx_hash ?? (rec as any)?.transaction;
+        if (claimed) {
+          store.decide(handle, 600_000, "SUBMITTED", String(claimed));
+          void reconcileStore(store, cfg.network as "public" | "testnet").catch(() => { /* hourly retry holds */ });
+        } else store.decide(handle, 300_000, "DENIED");
       }
       return text({ ok: true, decision: rec });
     });

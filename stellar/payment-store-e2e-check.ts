@@ -47,12 +47,16 @@ const ACCT = "GA3HORS72CZYHJTTNGPNBBXWWN5Q7S5F2XG6SYYBQX2Q6T7S6Q7Q6T7Q";
   // The vault in the config file is the account the hold must attach to.
   const cfg = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
   const acct: string = cfg.vault ?? cfg.address ?? ACCT;
-  const b = s.beginBuy({ idemKey: "e2e-parked", payloadSeed: "https://seller.example/api\n\n" + acct, account: acct, amount: 1, asset: "PDX:testnet", url: "https://seller.example/api" });
+  const b = s.beginBuy({ idemKey: "e2e-parked", payloadSeed: `https://seller.example/api\n\n` + acct, account: acct, amount: 1, asset: "PDX:testnet", url: "https://seller.example/api" });
   if (!b.duplicate) {
     s.setHandle(b.paymentId, "e2e-handle", "https://seller.example/s/e2e-handle");
     s.transition(b.paymentId, "AWAITING_APPROVAL", ["RECEIVED"]);
   }
-  ok("parked hold is eternal in the store another process will read", s.heldTotalFor(acct, Date.now() + 365 * 864e5) >= 1);
+  // Audit round-2 P0: a crash between beginBuy and setHandle — durable
+  // reservation, NO handle. The old recoverParked() filtered these out and
+  // the restart silently re-admitted their money.
+  const h = s.beginBuy({ idemKey: "e2e-crashed", payloadSeed: "crash-window", account: acct, amount: 2, asset: "PDX:testnet", url: "https://seller.example/api2" });
+  ok("crashed mid-buy hold is durable in the store", s.heldTotalFor(acct, Date.now() + 365 * 864e5) >= 3 && !h.duplicate);
   s.close();
 }
 
@@ -91,7 +95,8 @@ send(2, "notifications/initialized");
 await new Promise((r) => setTimeout(r, 300));
 
 ok("server booted against the durable store", /paydlux mcp:/.test(err), err.slice(0, 160));
-ok("it RECOVERED the parked payment written by the dead process", /recovered 1 parked payment/.test(err), err.slice(0, 300));
+ok("it RECOVERED both durable payments written by the dead process — parked AND the handle-less crashed hold",
+  /recovered 2 open payment\(s\)/.test(err), err.slice(0, 300));
 
 // Exact-match status rule: the SAME handle/status_url that the old process
 // issued must now be accepted (fetch of an unreachable seller → pending, but

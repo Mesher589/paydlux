@@ -16,6 +16,27 @@ back.
 3. Start; confirm the boot output shows `vault <addr> verified on-chain` and
    the recovered-parked count you expect.
 
+## @paydlux/agent 0.1.34 — settlement is the ledger's answer (2026-12-07)
+
+Second external review (on 0.1.33) closed. The buyer side now lives under the
+same law as the seller side: nobody's word settles a payment.
+
+- `reconcileStore` demands PROOF, not existence: the transaction succeeded
+  AND its operations contain our money (our account, this amount, this asset).
+  A real-but-unrelated, wrong-amount or failed transaction never confirms.
+- The buy path never writes `CONFIRMED` from a seller-reported hash: claims
+  land in `SUBMITTED` and only matching ledger proof settles the hold.
+  Approval polling mirrors the rule.
+- Crash recovery is complete: a restart re-seeds EVERY open reservation,
+  including one whose handle was never written (crash between `beginBuy` and
+  `setHandle`) — previously invisible to recovery and silently re-spendable.
+- **BEHAVIOR CHANGE:** buy-capable `paydlux mcp` REFUSES to start without
+  `PAYDLUX_STATE_DB`. Set it (docs/DEPLOYMENT.md); `PAYDLUX_INSECURE_STATE=1`
+  is the loud, unsupported escape hatch only. Escrow receipts now carry our
+  own submitted lock hash, not the seller's echo.
+- Rollback: previous version + pre-upgrade state DB (the DB gained nothing;
+  older binaries read it fine — recovery completeness simply gets weaker).
+
 ## @paydlux/agent 0.1.33 — P1 release (2026-12-07)
 
 - P1.1: https becomes the payment floor; the only opt-out is explicit `allowPrivate`.

@@ -125,13 +125,15 @@ const begin = (s: PaymentStore, key: string, amount: number, seed?: string) =>
   s3.close();
 }
 
-// (16) P0.3/P1.3 reconcile: proof from the ledger settles holds; absence never does.
+// (16) P0.3/P1.3 + audit round-2: proof from the ledger settles holds;
+// existence alone NEVER does — the tx must be successful AND contain our
+// money (from our account, this amount, this asset). Silence never releases.
 {
-  console.log("\n(16) reconcile: the ledger decides\n");
+  console.log("\n(16) reconcile: the ledger decides, and it decides exactly\n");
   const s2 = new PaymentStore(":memory:");
-  const rj = s2.beginBuy({ idemKey: "rc-1", payloadSeed: "url:rc-1", account: ACCT, amount: 1, url: "https://seller.example/rc-1" });
+  const rj = s2.beginBuy({ idemKey: "rc-1", payloadSeed: "url:rc-1", account: ACCT, amount: 1, asset: "XLM", url: "https://seller.example/rc-1" });
   s2.transition((rj as any).paymentId, "SUBMITTED", ["RECEIVED"], { tx_hash: "0".repeat(64) });
-  const fourOhFour = (async () => ({ ok: false, status: 404 })) as unknown as typeof fetch;
+  const fourOhFour = (async () => ({ ok: false, status: 404, json: async () => null })) as unknown as typeof fetch;
   const settled404 = await reconcileStore(s2, "testnet", fourOhFour);
   ok("404 from Horizon changes NOTHING (absence is not failure)",
     settled404.length === 0 && s2.findByIdem("rc-1")!.state === "SUBMITTED", s2.findByIdem("rc-1")!.state);
@@ -140,15 +142,81 @@ const begin = (s: PaymentStore, key: string, amount: number, seed?: string) =>
   try { await reconcileStore(s2, "testnet", async () => { throw new Error("network down"); }); } catch { threw = true; }
   ok("fetch errors inside the loop never throw (holds stand, retry later)",
     !threw && s2.findByIdem("rc-1")!.state === "SUBMITTED");
-  // a real, immutable testnet transaction (the P0.3 clawback capture's tx): proof -> CONFIRMED + release
+  // --- audit round-2 P0: the hash is a CLAIM. A real, successful, unrelated
+  // transaction must not confirm our payment; only OUR money in it may.
+  const mk = (fake: Record<string, any>) => (async (u: string) =>
+    u.includes("/operations")
+      ? { ok: true, json: async () => ({ _embedded: { records: fake.ops } }) }
+      : { ok: true, json: async () => ({ successful: fake.successful ?? true }) }) as unknown as typeof fetch;
+  const rjP = s2.beginBuy({ idemKey: "rc-p", payloadSeed: "url:rc-p", account: ACCT, amount: 1, asset: "XLM", url: "https://seller.example/rc-p" });
+  s2.transition((rjP as any).paymentId, "SUBMITTED", ["RECEIVED"], { tx_hash: "1".repeat(64) });
+  // fabricated hash #1: tx exists, successful — but pays someone else's money
+  await reconcileStore(s2, "testnet", mk({ ops: [{ type: "payment", from: "GBUSYOTHERACCOUNTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", amount: "1.0000000", asset_type: "native" }] }));
+  ok("a successful-but-unrelated transaction does NOT confirm our payment",
+    s2.findByIdem("rc-p")!.state === "SUBMITTED" && s2.heldTotalFor(ACCT) >= 1, s2.findByIdem("rc-p")!.state);
+  // fabricated hash #2: right account, wrong amount
+  s2.transition((rjP as any).paymentId, "UNKNOWN", ["SUBMITTED"], { tx_hash: "2".repeat(64) });
+  await reconcileStore(s2, "testnet", mk({ ops: [{ type: "payment", from: ACCT, amount: "0.0000001", asset_type: "native" }] }));
+  ok("right sender, wrong amount does NOT confirm", s2.findByIdem("rc-p")!.state === "UNKNOWN", s2.findByIdem("rc-p")!.state);
+  // fabricated hash #3: right money, FAILED transaction
+  s2.transition((rjP as any).paymentId, "SUBMITTED", ["UNKNOWN"], { tx_hash: "3".repeat(64) });
+  await reconcileStore(s2, "testnet", mk({ successful: false, ops: [{ type: "payment", from: ACCT, amount: "1.0000000", asset_type: "native" }] }));
+  ok("a FAILED transaction never confirms, even with matching money", s2.findByIdem("rc-p")!.state === "SUBMITTED", s2.findByIdem("rc-p")!.state);
+  // fabricated hash #4: right money, right tx — proof at last
+  await reconcileStore(s2, "testnet", mk({ ops: [{ type: "payment", from: ACCT, amount: "1.0000000", asset_type: "native" }] }));
+  ok("only our own successful payment confirms (and releases)",
+    s2.findByIdem("rc-p")!.state === "CONFIRMED", s2.findByIdem("rc-p")!.state);
+  // a real, immutable testnet transaction (the P0.3 clawback capture's tx),
+  // row built from its REAL operations fetched live — the fixture cannot lie.
   const clawTx = "f36603a4337ff92ff54f8ba828bba838351fcb21b8b52d008b90dc192fe85e7d";
-  const rj2 = s2.beginBuy({ idemKey: "rc-2", payloadSeed: "url:rc-2", account: ACCT, amount: 2, url: "https://seller.example/rc-2" });
-  s2.transition((rj2 as any).paymentId, "UNKNOWN", ["RECEIVED"], { tx_hash: clawTx });
-  const settled = await reconcileStore(s2, "testnet"); // REAL fetch: that tx exists forever on testnet
-  ok("ledger proof (real testnet tx) resolves UNKNOWN to CONFIRMED and releases the hold",
-    settled.includes((rj2 as any).paymentId) && s2.findByIdem("rc-2")!.state === "CONFIRMED" && s2.heldTotalFor(ACCT) === 1,
-    `settled=${settled.length} state=${s2.findByIdem("rc-2")!.state} held=${s2.heldTotalFor(ACCT)}`);
+  const opsRes = await fetch(`https://horizon-testnet.stellar.org/transactions/${clawTx}/operations?limit=200`);
+  const ops = ((await opsRes.json()) as any)?._embedded?.records ?? [];
+  const payOp = ops.find((o: any) => ["payment", "clawback", "path_payment_strict_receive", "path_payment_strict_send"].includes(o.type));
+  ok("the forever-testnet fixture tx still carries a money op", !!payOp, JSON.stringify(ops.map((o: any) => o.type)));
+  if (payOp) {
+    const acct = payOp.from ?? payOp.source_account;
+    const asset = payOp.asset_type === "native" ? "XLM" : `${payOp.asset_code}:${payOp.asset_issuer}`;
+    const rj2 = s2.beginBuy({ idemKey: "rc-2", payloadSeed: "url:rc-2", account: acct, amount: Number(payOp.amount ?? payOp.num), asset, url: "https://seller.example/rc-2" });
+    s2.transition((rj2 as any).paymentId, "UNKNOWN", ["RECEIVED"], { tx_hash: clawTx });
+    const settled = await reconcileStore(s2, "testnet"); // REAL fetch: that tx exists forever on testnet
+    ok("ledger proof (real testnet tx, real ops) resolves UNKNOWN to CONFIRMED and releases the hold",
+      settled.includes((rj2 as any).paymentId) && s2.findByIdem("rc-2")!.state === "CONFIRMED" && s2.heldTotalFor(acct) === 0,
+      `settled=${settled.length} state=${s2.findByIdem("rc-2")?.state} held=${s2.heldTotalFor(acct)}`);
+    // and the SAME tx must NOT confirm a different payment of different money
+    const rj3 = s2.beginBuy({ idemKey: "rc-3", payloadSeed: "url:rc-3", account: acct, amount: Number(payOp.amount ?? payOp.num) + 100, asset, url: "https://seller.example/rc-3" });
+    s2.transition((rj3 as any).paymentId, "SUBMITTED", ["RECEIVED"], { tx_hash: clawTx });
+    const settled3 = await reconcileStore(s2, "testnet");
+    ok("the same real tx does not confirm an amount it does not contain",
+      !settled3.includes((rj3 as any).paymentId) && s2.findByIdem("rc-3")!.state === "SUBMITTED");
+  }
   s2.close();
+}
+
+// (17) audit round-2 P0: recovery must cover EVERY open reservation, handle
+// or not — the crash window sits between beginBuy and setHandle.
+{
+  console.log("\n(17) recoverOpen: the restart sees what the dead process owed\n");
+  const s = new PaymentStore(":memory:");
+  const a = s.beginBuy({ idemKey: "ro-a", payloadSeed: "u", account: ACCT, amount: 3, asset: "XLM", url: "https://seller.example/a" }); // crashed before setHandle
+  const b = s.beginBuy({ idemKey: "ro-b", payloadSeed: "u", account: ACCT, amount: 4, asset: "XLM", url: "https://seller.example/b" });
+  s.setHandle((b as any).paymentId, "h-b", "https://seller.example/s/h-b");                                      // parked, handle present
+  const c = s.beginBuy({ idemKey: "ro-c", payloadSeed: "u", account: ACCT, amount: 5, asset: "XLM", url: "https://seller.example/c" });
+  s.transition((c as any).paymentId, "FAILED_DEFINITIVE", ["RECEIVED"]);
+  s.releaseForPayment((c as any).paymentId);                                                                      // truly gone
+  const open = s.recoverOpen();
+  ok("recoverOpen returns the handle-less held reservation (recoverParked's hole)", open.some((r) => r.amount === 3 && r.handle === null), JSON.stringify(open.map((r) => [r.amount, r.handle])));
+  ok("recoverOpen returns the parked one too", open.some((r) => r.amount === 4 && r.handle === "h-b" && r.statusUrl === "https://seller.example/s/h-b"));
+  ok("a definitively-failed, released payment is NOT re-recovered", !open.some((r) => r.amount === 5));
+  ok("recoverOpen total equals the durable held total", open.reduce((x, r) => x + r.amount, 0) === s.heldTotalFor(ACCT));
+  // decide() carrying a claimed hash: the row lands SUBMITTED with the claim,
+  // never CONFIRMED — the ledger has not spoken.
+  const d = s.beginBuy({ idemKey: "ro-d", payloadSeed: "u", account: ACCT, amount: 6, asset: "XLM", url: "https://seller.example/d" });
+  s.setHandle((d as any).paymentId, "h-d", null);
+  s.transition((d as any).paymentId, "AWAITING_APPROVAL", ["RECEIVED"]);
+  s.decide("h-d", 600_000, "SUBMITTED", "f".repeat(64));
+  ok("a seller-claimed hash on approval lands SUBMITTED carrying the claim — never CONFIRMED",
+    s.findByIdem("ro-d")!.state === "SUBMITTED" && s.findByIdem("ro-d")!.tx_hash === "f".repeat(64), s.findByIdem("ro-d")!.state);
+  s.close();
 }
 
 console.log(fails ? `\n${fails} FAILURES` : "\nall good");

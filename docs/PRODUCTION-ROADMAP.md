@@ -81,8 +81,14 @@ polling works after reboot, path substitution still refused) — both in CI._
 - [x] Reserve before anything moves: in-process `tryReserve` runs
   synchronously after the last await (no interleave), and the durable
   `PaymentStore.beginBuy` is a SQLite `BEGIN IMMEDIATE` insert of payment +
-  reservation as one transaction — the compare-and-reserve is atomic across
-  processes, not just within one.
+  reservation as one transaction — payment and reservation land together or
+  not at all, across crashes and processes alike. The COMPARISON that decides
+  the reservation, however, reads the in-process `ReservationBook`, so the
+  budget guarantee is a SINGLE-INSTANCE guarantee (enforced by the store's
+  writer lock), not a cross-process atomic compare-and-reserve. Multi-process
+  sellers would need the budget check itself inside the SQLite transaction;
+  until that exists, no one may claim it. (Corrected 2026-12-07 after external
+  review called the original wording an overstatement — it was right.)
 - [x] Approval-pending and ambiguous payments KEEP their reservation:
   parked (`AWAITING_APPROVAL`) rows carry `expires_at = NULL` — no expiry
   until a human decides — and `UNKNOWN` (200-but-no-tx) holds until the
@@ -243,6 +249,40 @@ cannot re-shape.
 - [ ] Bind approval to the exact transaction hash and payment ID.
 
 **Acceptance:** Changing any security-relevant transaction field after display invalidates approval/signing.
+
+### P0.7 Settlement confirmation from the ledger — COMPLETE 2026-12-07
+
+Closure of the second external review's findings (round 2, on 0.1.33): the
+buyer side had not yet been told the law — nobody's word settles a payment.
+
+- [x] `reconcileStore` no longer treats hash EXISTENCE as settlement. Proof
+  is now: the transaction SUCCEEDED **and** its operations contain our money
+  — from our account, this amount, this asset/issuer. A real-but-unrelated,
+  wrong-amount, or failed transaction never confirms; inability to fetch the
+  operations is a reason to hold, never to guess. Proven by four adversarial
+  fake-ledger cases in `stellar/payment-store-check.ts` (16), and the
+  forever-testnet fixture was rebuilt from the tx's REAL operations fetched
+  live — a fixture that quotes the ledger cannot lie — plus the negative:
+  the same real tx must not confirm an amount it does not contain.
+- [x] The buy path never writes `CONFIRMED` from a seller-reported hash
+  again: the claim lands in `SUBMITTED`, the ledger is asked immediately,
+  and only matching proof settles the hold (`buy.settled` vs `buy.unverified`
+  audit events). Approval-polling mirrors the rule (`decide(..., "SUBMITTED",
+  claim)` → reconcile decides).
+- [x] Crash-recovery completeness: startup re-seeds EVERY open reservation
+  (`recoverOpen`), handle present or not — closing the window where a crash
+  between `beginBuy` and `setHandle` erased a durable hold from the budget.
+  Proven end-to-end: `payment-store-e2e-check.ts` writes a handle-less
+  reservation, restarts the real MCP server, and demands it back.
+- [x] Buy capability requires durable state: `paydlux mcp` REFUSES to expose
+  buy tools without `PAYDLUX_STATE_DB`; `PAYDLUX_INSECURE_STATE=1` is the
+  loud, explicit, unsupported opt-out. Asserted both ways in
+  `stellar/mcp-check.ts` (8b).
+- [x] The escrow receipt reports OUR submitted lock hash, not the seller's
+  echo of it (`stellar/agent.ts`).
+
+Not claimed closed: the full P0.6 approver-side byte binding above, and a
+cross-process (multi-instance) budget compare — see the P0.2 correction.
 
 ## P1 — Required before broad production use
 

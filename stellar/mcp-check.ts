@@ -31,10 +31,11 @@ const ok = (label: string, cond: boolean, detail = "") => {
   if (!cond) fails++;
 };
 
-function connect(args: string[]): Client {
+function connect(args: string[], env: Record<string, string> = {}): Client {
   const client = new Client({ name: "paydlux-check", version: "1.0.0" });
   const transport = new StdioClientTransport({
     command: TSX, args: [SERVER, ...args], cwd: ROOT, stderr: "ignore",
+    env: { ...process.env, ...env } as Record<string, string>,
   });
   // connect() is async; callers await the returned promise via `ready`.
   (client as any).ready = client.connect(transport);
@@ -55,7 +56,7 @@ if (!existsSync(VAULT_FILE)) {
 }
 const VAULT_JSON = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
 
-const client = connect(["--file", VAULT_FILE, "--allow-legacy-vault"]);
+const client = connect(["--file", VAULT_FILE, "--allow-legacy-vault"], { PAYDLUX_STATE_DB: join(mkdtempSync(join(tmpdir(), "pdlx-mcpchk-")), "state.db") });
 await (client as any).ready;
 
 // 1. Handshake.
@@ -156,6 +157,21 @@ ok("--read-only drops the buying prompt too", !roPrompts.includes("paydlux_buy_s
 ok("--read-only keeps the budget review", roPrompts.includes("paydlux_budget_review"), roPrompts.join(", "));
 ro.close();
 
+// 8b. Audit round-2 P1: buy capability without durable state is REFUSED at
+// boot — not warned. RAM reservations that die with the process are not
+// reservations; only an explicit PAYDLUX_INSECURE_STATE=1 opts out, loudly.
+const noStoreEnv: any = { ...process.env }; delete noStoreEnv.PAYDLUX_STATE_DB;
+const noStore = spawnSync(TSX, [SERVER, "--file", VAULT_FILE, "--allow-legacy-vault"], {
+  cwd: ROOT, encoding: "utf8", env: noStoreEnv, timeout: 30_000,
+});
+ok("buy-capable boot without PAYDLUX_STATE_DB is refused (exit 1, honest reason)",
+  noStore.status === 1 && /REFUSING to expose buy tools/.test(noStore.stderr), `status=${noStore.status} ${noStore.stderr.slice(0, 140)}`);
+const insecure = spawnSync(TSX, [SERVER, "--file", VAULT_FILE, "--allow-legacy-vault"], {
+  cwd: ROOT, encoding: "utf8", env: { ...noStoreEnv, PAYDLUX_INSECURE_STATE: "1" }, timeout: 20_000,
+});
+ok("the explicit RAM opt-out starts (not exit 1) and ALERTS that it is opt-out, not the supported mode",
+  insecure.status !== 1 && /ALERT — PAYDLUX_INSECURE_STATE=1/.test(insecure.stderr), `status=${insecure.status} ${insecure.stderr.slice(0, 140)}`);
+
 // 9. A key file other users can read is refused.
 const dir = mkdtempSync(join(tmpdir(), "paydlux-mcp-check-"));
 const loose = join(dir, "loose.json");
@@ -172,9 +188,16 @@ ok("world-readable key file refused", /chmod 600/.test(refused), refused.slice(0
 // (spawnSync, not execFileSync: the human-facing lines go to stderr, and stdout
 // is the JSON-RPC channel — a success-path capture must read both.)
 const spawnMcp = (extra: string[]) => {
-  const r = spawnSync(TSX, [SERVER, "--file", VAULT_FILE, ...extra], { cwd: ROOT, encoding: "utf8", input: "" });
+  // Give these runs a durable store: they exist to test the LEGACY-SEED rule,
+  // and the durable-state gate (8b) has its own assertions. Tests must not
+  // collide over which refusal fired.
+  const r = spawnSync(TSX, [SERVER, "--file", VAULT_FILE, ...extra], {
+    cwd: ROOT, encoding: "utf8", input: "",
+    env: { ...process.env, PAYDLUX_STATE_DB: join(dir0, `spawn-${extra.join("_").replace(/[^a-z-]/gi, "") || "plain"}.db`) },
+  });
   return `${r.stdout ?? ""}${r.stderr ?? ""}`;
 };
+const dir0 = mkdtempSync(join(tmpdir(), "paydlux-mcp-spawn-"));
 const buyRefused = spawnMcp([]);
 ok("legacy seed file refused in buy mode", /REFUSING to start in buy mode/.test(buyRefused) && /agent-config/.test(buyRefused), buyRefused.slice(0, 200) || "server started anyway");
 const roOut = spawnMcp(["--read-only"]);
