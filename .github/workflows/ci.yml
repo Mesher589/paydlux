@@ -121,13 +121,19 @@ jobs:
       - name: pack the tarball
         run: |
           npm run build
+          mkdir -p /tmp/pack
           npm pack --pack-destination /tmp/pack
       - name: clean-install + bin + import smoke
         run: |
           TARBALL=$(ls /tmp/pack/*.tgz)
-          npm install -g "$TARBALL"
-          command -v paydlux
-          paydlux --help >/dev/null 2>&1 || paydlux --version >/dev/null || paydlux 2>&1 | grep -qi usage
+          # a clean consumer project, the way a real buyer installs us — and
+          # the only honest way to ESM-resolve the package (Node does not
+          # resolve global installs from arbitrary cwds)
+          mkdir -p /tmp/consumer
+          printf '{"name":"smoke","private":true}\n' > /tmp/consumer/package.json
+          npm install --prefix /tmp/consumer "$TARBALL"
+          /tmp/consumer/node_modules/.bin/paydlux --help >/dev/null 2>&1 || /tmp/consumer/node_modules/.bin/paydlux --version >/dev/null
+          cd /tmp/consumer
           node --input-type=module -e "const m = await import('@paydlux/agent'); if (!Object.keys(m).length) process.exit(1)"
       - name: keep the tarball as the rollback artifact (90 days)
         uses: actions/upload-artifact@v4
