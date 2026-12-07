@@ -675,7 +675,15 @@ async function surfacesLive() {
  */
 async function surfacesServe(path: string): Promise<boolean> {
   const want = resolve(process.cwd(), path);
-  for (const port of [Number(arg("desk") ?? 4022), Number(arg("port") ?? 4021)]) {
+  // ALL THREE ports, not just the desk pair. On the 2026-12-07 flip this
+  // checked 4021/4022 (a MAINNET seller was on them — match), said "already
+  // running", and walked past 4023 — the port demo.paydlux.com actually
+  // routes to, where a TESTNET showcase was answering. A vault check that
+  // skips the one public money port is a vault check that proves nothing.
+  for (const port of [
+    Number(arg("desk") ?? 4022), Number(arg("port") ?? 4021),
+    Number(arg("demo-port") ?? 4023),
+  ]) {
     const who = await portHolder(port);
     const pid = Number((who?.match(/pid (\d+)/) ?? [])[1]);
     if (!pid) return false;

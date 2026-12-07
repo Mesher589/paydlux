@@ -1,4 +1,12 @@
-# Demo → mainnet flip (prepared, NOT executed)
+# Demo → mainnet flip — EXECUTED 2026-12-07
+
+Status: LIVE on mainnet. `demo.paydlux.com` sells `/market/data` at
+0.10 XLM from the mainnet vault (max 2/payment, 20/day). Acceptance loop
+settled on the public ledger: tx 3b4083458b15bd1f…4fff, memo pay_0002,
+source GCJGF…VWUB, `successful: true` read back from horizon.stellar.org.
+The flip exposed a real bug (vault-reuse probe checked desk/gateway ports
+but not the showcase port demo.paydlux.com routes to); fixed same day.
+Everything below is the runbook, kept current for future flips.
 
 What this is: demo.paydlux.com runs on **testnet** (play money). The flip
 starts the same demo against the **mainnet vault** (`paydlux-mainnet.json`,
