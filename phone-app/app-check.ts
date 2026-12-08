@@ -20,9 +20,11 @@ let pass = 0, fail = 0;
 const ok = (c: unknown, m: string) => { c ? (pass++, console.log("  \u2705 " + m)) : (fail++, console.log("  \u274c " + m)); };
 
 /** submitApproved throws with the ledger's own word; turn that into a result. */
-async function attempt(signedXdr: string) {
+async function attempt(signedXdr: string,
+  proof: { kind: "payment"; from: string; amount: string; tokenCode: string;
+           tokenIssuer: string | null; binding?: string }) {
   try {
-    await submitApproved(signedXdr, "testnet", horizonOf);
+    await submitApproved(signedXdr, "testnet", horizonOf, proof);
     return { rejected: false, detail: "accepted" };
   } catch (e: any) {
     return { rejected: true, detail: String(e.message).slice(0, 40) };
@@ -76,7 +78,9 @@ const main = async () => {
   ok(signed !== challenge.xdr, "the app produced a signed envelope");
 
   // ---- the ledger decides
-  const res = await submitApproved(signed, "testnet", horizon);
+  const res = await submitApproved(signed, "testnet", horizon, {
+    kind: "payment", from: vault.address, amount: "3.25",
+    tokenCode: "AGPAY", tokenIssuer: issuer.publicKey(), binding: challenge.hash });
   ok(res.ok === true, "the ledger accepted a signature made by the app's own code");
   ok(res.hash === challenge.hash, `ledger hash ${res.hash.slice(0, 16)}\u2026 equals the hash the human typed`);
 
@@ -93,7 +97,9 @@ const main = async () => {
   const badSig = new Uint8Array(await crypto.subtle.sign(
     "Ed25519", key, X.signaturePreimage("0".repeat(64))));
   const badSigned = X.addSignature(c2.xdr, badSig, approver.rawPublicKey());
-  const bad = await attempt(badSigned);
+  const bad = await attempt(badSigned, {
+    kind: "payment", from: vault.address, amount: "1.00",
+    tokenCode: "AGPAY", tokenIssuer: issuer.publicKey(), binding: c2.hash });
   ok(bad.rejected, `the ledger rejects it: ${bad.detail}`);
 
   // ---- an approver key the vault never authorised must fail
@@ -103,7 +109,9 @@ const main = async () => {
   const sSig = new Uint8Array(await crypto.subtle.sign(
     "Ed25519", strangerKey, X.signaturePreimage(c2.hash)));
   const strangerSigned = X.addSignature(c2.xdr, sSig, stranger.rawPublicKey());
-  const sres = await attempt(strangerSigned);
+  const sres = await attempt(strangerSigned, {
+    kind: "payment", from: vault.address, amount: "1.00",
+    tokenCode: "AGPAY", tokenIssuer: issuer.publicKey(), binding: c2.hash });
   ok(sres.rejected, `an unauthorised approver is rejected: ${sres.detail}`);
 
   console.log(`\n${fail ? "FAILURES: " + fail : "ALL CHECKS PASSED"}  (${pass} passed)\n`);

@@ -790,7 +790,9 @@ export class ApprovalDesk {
     }
     rec.signedXdr = signedXdr;
     try {
-      const res = await submitApproved(signedXdr, this.cfg.vault.network, this.cfg.vault.horizon);
+      // Release = money coming IN: hash binding + ledger probe, no outgoing-payment proof.
+      const res = await submitApproved(signedXdr, this.cfg.vault.network, this.cfg.vault.horizon,
+        { kind: "applied", binding: rec.challenge?.hash });
       rec.status = "settled";
       rec.tx = res.hash;
       console.log(`[desk] ${rec.id} ESCROW RELEASED ${rec.price} — ledger ${rec.tx}`);
@@ -838,7 +840,19 @@ export class ApprovalDesk {
 
     rec.signedXdr = signedXdr;
     try {
-      const res = await submitApproved(signedXdr, this.cfg.vault.network, this.cfg.vault.horizon);
+      // The money proof for this payment, in the same words the ledger answers
+      // in: our vault, our token, this amount. "The ledger moved money" is not
+      // a confirmation of OUR payment — these four fields are.
+      const res = await submitApproved(signedXdr, this.cfg.vault.network, this.cfg.vault.horizon, {
+        kind: "payment",
+        from: this.cfg.vault.address,
+        amount: rec.price,
+        tokenCode: this.cfg.vault.token.getAssetType() === "native" ? "XLM" : this.cfg.vault.token.getCode(),
+        tokenIssuer: this.cfg.vault.token.getAssetType() === "native" ? null : (this.cfg.vault.token as any).getIssuer() ?? null,
+        // P0.6: this desk ISSUED the challenge, so its hash is the witness to
+        // bind to — the same bytes the phone saw, hex for hex.
+        binding: rec.challenge?.hash,
+      });
       rec.status = "settled";
       rec.tx = res.hash;
       this.recordSpend(rec, res.hash);

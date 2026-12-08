@@ -232,10 +232,16 @@ export class Gateway {
   }
 
   /** Take the phone's signature back and settle the escrow on the ledger. */
-  async submitEscrowRelease(signedXdr: string, orderId: string) {
+  async submitEscrowRelease(signedXdr: string, orderId: string, approvedHash?: string) {
     const o = this.orders.get(orderId);
     if (!o?.escrowId) throw new Error(`no escrow locked for order ${orderId}`);
-    const out = await submitApproved(signedXdr, this.cfg.vault.network, this.cfg.vault.horizon);
+    // An escrow release moves money IN — there is no outgoing payment to
+    // confirm, but the approved-hash binding and the ledger probe before any
+    // retry still apply, so the bytes are never re-submitted blind. The
+    // caller presenting the challenge hash proves which bytes were shown;
+    // without it the binding falls back to the returned bytes' own hash.
+    const out = await submitApproved(signedXdr, this.cfg.vault.network, this.cfg.vault.horizon,
+      { kind: "applied", binding: approvedHash });
     this.settled.add("escrow:" + o.escrowId);
     return out;
   }

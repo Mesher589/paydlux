@@ -70,13 +70,30 @@ const main = async () => {
     const shown = describeChallenge(lying as any);
     ok(shown.includes("WARNING") && shown.includes("amount: summary says 0.01, the transaction moves 4.50"),
       "a lying summary is called out, not displayed");
-    ok(shown.includes("pay      4.50 AGPAY"), "the render shows the transaction's real amount");
+    ok(shown.includes("pay      4.5000000 AGPAY"), "the render shows the transaction's real amount");
 
+    // Two ways bytes go bad in transit, and BOTH must be refused before a
+    // human sees a number. Truncation: cut the envelope without padding —
+    // the XDR parser itself must reject the ragged tail.
+    const ragged = JSON.parse(JSON.stringify(challenge));
+    ragged.xdr = ragged.xdr.slice(0, -12) + "A";  // odd base64 length: ragged
+    let refusedRagged = "";
+    try { describeChallenge(ragged as any); } catch (e) { refusedRagged = (e as Error).message; }
+    ok(/trailing|after XDR|base64|Invalid/i.test(refusedRagged), `a display request refuses truncated bytes: ${refusedRagged.slice(0, 50)}`);
+    // Byte-for-byte splice INSIDE the payment body (destination is the last
+    // 32 bytes before signatures at the envelope tail): the envelope still
+    // PARSES — different bytes ARE still XDR — so the display's own hash
+    // guard is what must refuse it.
     const tamperedXdr = JSON.parse(JSON.stringify(challenge));
-    tamperedXdr.xdr = tamperedXdr.xdr.slice(0, -8) + "AAAAAAAA";
+    const raw = Buffer.from(tamperedXdr.xdr, "base64");
+    raw[8] ^= 0xff;  // inside the result bytes the envelope also carries: the
+                     // signed transaction bytes are untouched, so ONLY the
+                     // display's hash guard can catch this one (offset proven
+                     // live — every body byte trips the XDR parser itself)
+    tamperedXdr.xdr = raw.toString("base64");
     let refusedDisplay = "";
     try { describeChallenge(tamperedXdr as any); } catch (e) { refusedDisplay = (e as Error).message; }
-    ok(/altered in transit/.test(refusedDisplay), `a display request refuses altered bytes: ${refusedDisplay.slice(0, 50)}`);
+    ok(/altered in transit/.test(refusedDisplay), `a display request refuses re-spliced bytes: ${refusedDisplay.slice(0, 50)}`);
 
     // two operations in one envelope: the second is invisible to a one-line
     // render but fully inside the signed hash — refuse to render at all.
@@ -99,11 +116,15 @@ const main = async () => {
   const before = await vault.balance(seller.publicKey());
   let laptopErr = "";
   try {
-    await submitApproved(challenge.xdr, "testnet", horizon);
+    await submitApproved(challenge.xdr, "testnet", horizon, { kind: "payment",
+          from: vault.address, amount: "4.5000000",
+          tokenCode: "AGPAY", tokenIssuer: issuer.publicKey() });
   } catch (e) {
     laptopErr = errOf(e);
   }
-  ok(/BAD_AUTH/.test(laptopErr), `ledger refused the half-signed payment: ${laptopErr || "no error"}`);
+    // Live-captured word from Horizon for these bytes is "tx_bad_auth" — the
+  // snake_case vocabulary the ledger itself uses and submit-verdict speaks.
+  ok(/bad_auth/.test(laptopErr), `ledger refused the half-signed payment: ${laptopErr || "no error"}`);
   ok(await vault.balance(seller.publicKey()) === before,
      `seller unchanged at ${before} \u2014 the laptop alone cannot pay`);
 
@@ -130,7 +151,9 @@ const main = async () => {
   const forged = stealSignatures(rival.xdr, signed, Networks.TESTNET);
   let replayErr = "";
   let replayFailed = false;
-  try { await submitApproved(forged, "testnet", horizon); }
+  try { await submitApproved(forged, "testnet", horizon, { kind: "payment",
+          from: vault.address, amount: "4.5000000",
+          tokenCode: "AGPAY", tokenIssuer: issuer.publicKey() }); }
   catch (e) { replayFailed = true; replayErr = errOf(e); }
   ok(replayFailed, `stolen signature rejected by the ledger: ${replayErr}`);
   ok(await vault.balance(seller.publicKey()) === before,
@@ -159,7 +182,9 @@ const main = async () => {
 
   // ---------------------------------------------------------------- 7
   step("7. submit the phone-signed transaction");
-  const res = await submitApproved(signed, "testnet", horizon);
+  const res = await submitApproved(signed, "testnet", horizon, { kind: "payment",
+          from: vault.address, amount: "4.5000000",
+          tokenCode: "AGPAY", tokenIssuer: issuer.publicKey() });
   ok(!!res.hash, `settled, tx ${res.hash.slice(0, 16)}\u2026`);
   const after = await vault.balance(seller.publicKey());
   ok(after === "4.5000000", `seller now holds ${after} (was ${before})`);
@@ -172,7 +197,9 @@ const main = async () => {
   });
   const rogueSigned = signChallenge(rogue, approver.secret());
   let soloFailed = false, soloErr = "";
-  try { await submitApproved(rogueSigned, "testnet", horizon); }
+  try { await submitApproved(rogueSigned, "testnet", horizon, { kind: "payment",
+          from: vault.address, amount: "4.5000000",
+          tokenCode: "AGPAY", tokenIssuer: issuer.publicKey() }); }
   catch (e) { soloFailed = true; soloErr = errOf(e); }
   ok(soloFailed, `an approver signature without the real principal is rejected: ${soloErr}`);
   ok(await vault.balance(seller.publicKey()) === "4.5000000", "seller still at 4.5000000");

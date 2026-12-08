@@ -63,10 +63,15 @@ export function txResultName(resultXdr: string): string | undefined {
 }
 
 export class StellarTxError extends Error {
-  constructor(public code: string, cause?: unknown) {
+  /** The untouched SDK error, when there was one: a wrapper that erases the
+   *  rejection envelope turns every downstream classifier into a guess. Carry
+   *  it so submit-verdict can still READ the ledger's bytes, not our echo. */
+  readonly raw?: unknown;
+  constructor(public code: string, cause?: unknown, raw?: unknown) {
     super(`stellar tx rejected: ${code}`);
     this.name = "StellarTxError";
     (this as any).cause = cause;
+    this.raw = raw;
   }
 }
 

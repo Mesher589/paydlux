@@ -85,6 +85,7 @@
     "test:ledger": "tsx stellar/spend-account-check.ts",
     "test:store": "tsx stellar/payment-store-check.ts",
     "test:store:e2e": "tsx stellar/payment-store-e2e-check.ts",
+    "test:verdict": "tsx stellar/submit-verdict-check.ts",
     "test:sec": "tsx stellar/net-guard-check.ts && tsx stellar/escrow-policy-check.ts && tsx stellar/endpoint-probe-check.ts && tsx stellar/spend-account-check.ts && tsx stellar/payment-store-check.ts && tsx phone-app/divergence-check.ts"
   },
   "keywords": [

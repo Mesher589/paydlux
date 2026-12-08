@@ -22,6 +22,7 @@ import {
 } from "@stellar/stellar-sdk";
 import type { Network } from "./vault.ts";
 import { passphrase, StellarTxError, txResultName } from "./vault.ts";
+import { submitApprovedVerdict } from "./submit-verdict.ts";
 
 /** What the seller sends to the phone. Unsigned on purpose. */
 export type ApprovalChallenge = {
@@ -190,26 +191,57 @@ export async function submitApproved(
   signedXdr: string,
   network: Network,
   horizon: import("@stellar/stellar-sdk").Horizon.Server,
+  proof:
+    | { kind: "payment";
+        /** the vault account the money must leave */
+        from: string;
+        /** the approved amount — a larger payment is a DIFFERENT payment */
+        amount: string;
+        tokenCode: string;   // "XLM" with tokenIssuer null means native
+        tokenIssuer: string | null;
+        /** the 64-hex the human saw and approved — carried by the caller who
+         *  holds the challenge, so the promise binds to THEIR witness */
+        binding?: string }
+    // An escrow release moves money IN: there is no outgoing payment to
+    // confirm. Only the one honest question applies — did these exact bytes
+    // land? — and "applied, nothing recognised" still holds as UNCONFIRMED.
+    | { kind: "applied"; binding?: string },
 ): Promise<{ hash: string; ok: true }> {
   const pass = passphrase(network);
   const tx = TransactionBuilder.fromXDR(signedXdr, pass) as unknown as Transaction;
   if (!tx.signatures.length) throw new Error("no signatures on the returned transaction");
-  try {
-    await horizon.submitTransaction(tx);
-    return { hash: Buffer.from(tx.hash()).toString("hex"), ok: true };
-  } catch (e) {
-    // Horizon answers 400 with the reason buried in the result codes. Surface
-    // the ledger's own word (BAD_AUTH, OP_INNER, ...) instead of "400".
-    let codes: string[] | undefined;
-    try { codes = (e as any)?.resultResultCodes?.()?.results; } catch { /* shape differs */ }
-    codes ??= (e as any)?.response?.data?.extras?.result_codes?.results;
-    const resultXdr = (e as any)?.response?.data?.extras?.result_xdr;
-    const detail = codes?.join(",")
-      || (resultXdr ? txResultName(resultXdr) : undefined)
-      || resultXdr
-      || (e as Error).message;
-    throw new StellarTxError(detail, e);
+  // The hash a human approved is a promise: the same hex must be what we
+  // submit AND what the ledger is asked about. If the returned bytes hash to
+  // anything else, they are not the approved transaction — refuse, never
+  // resubmit-and-hope under a new identity. The binding is against the
+  // CHALLENGE's hash when the caller can supply it (the phone flow has it);
+  // without that argument the hash of these bytes is all there is to bind to.
+  const approvedHash = Buffer.from(tx.hash()).toString("hex");
+  if (proof.binding && proof.binding !== approvedHash) {
+    throw new StellarTxError("approval hash mismatch", new Error(
+      `the returned bytes hash to ${approvedHash}, not the ${proof.binding} a human approved — these are NOT the approved transaction`));
   }
+  const outcome = await submitApprovedVerdict(signedXdr, network, horizon, proof);
+  if (!outcome.ok && outcome.settled) {
+    // The submit call failed but the LEDGER says these very bytes landed.
+    // The ledger wins: report the payment, with the envelope's word kept.
+    return { hash: approvedHash, ok: true };
+  }
+  if (!outcome.ok) {
+    const v = outcome.verdict;
+    // StellarTxError.code carries the ledger's own word, so every existing
+    // caller that pattern-matches on it keeps working — now with an honest
+    // message behind the code. And the raw error travels along: a wrapper
+    // that dropped the rejection envelope made every downstream readSubmit-
+    // Envelope classify as "no decodable envelope" — the ledger had plainly
+    // ANSWERED (tx_bad_auth, live) and we would have called that silence.
+    throw new StellarTxError(v.code, new Error(
+      v.kind === "definitive" ? `rejected for good by the ledger: ${v.code}`
+      : v.kind === "retryable" ? `rejected before applying: ${v.code} (only the fee may change — a rebuild needs new human approval)`
+      : `${v.code} — the approved bytes are still valid; the ledger was asked and said: ${outcome.ledgerDetail ?? "no answer"}`)
+      , outcome.raw);
+  }
+  return { hash: approvedHash, ok: true };
 }
 
 /**
