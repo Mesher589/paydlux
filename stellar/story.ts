@@ -25,7 +25,10 @@ import { newPortalKey } from "./desk.ts";
 import { deskKeys, ensurePayee, VAULT_FILE_DEFAULT } from "./cli.ts";
 import { PUBLIC_HOST, runTunnel, tunnelLive, tunnelProblem } from "./tunnel.ts";
 
-const GATEWAY_PORT = 4021, DESK_PORT = 4022;
+// Default stays 4021/4022 (the cloudflared config and --tls story expect them),
+// but a live seller squatting 4021 must not force editing the script: override here.
+const GATEWAY_PORT = Number(process.env.PAYDLUX_STORY_PORT ?? 4021);
+const DESK_PORT = Number(process.env.PAYDLUX_STORY_DESK_PORT ?? 4022);
 const PUBLIC = process.argv.includes("--public");
 const TLS = process.argv.includes("--tls");
 const SPLIT = process.argv.includes("--split");
