@@ -88,6 +88,7 @@
     "test:verdict": "tsx stellar/submit-verdict-check.ts",
     "test:opset": "tsx stellar/op-set-check.ts",
     "test:export": "tsx stellar/export-check.ts",
+    "test:merchant": "tsx stellar/merchant-id-check.ts",
     "test:sec": "tsx stellar/net-guard-check.ts && tsx stellar/escrow-policy-check.ts && tsx stellar/endpoint-probe-check.ts && tsx stellar/spend-account-check.ts && tsx stellar/payment-store-check.ts && tsx phone-app/divergence-check.ts"
   },
   "keywords": [

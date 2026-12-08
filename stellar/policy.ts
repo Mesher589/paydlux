@@ -57,6 +57,14 @@ export type Policy = {
   /** which category a seller's account falls into */
   payeeCategory?: Record<string, string>;
   /**
+   * merchant-id: account -> domain the human VERIFIED at map time (a binding
+   * file signed by that account was found at https://domain/.well-known/
+   * paydlux.json). A record of a check performed, never an assertion of trust:
+   * it is display metadata for the rules page and the approval view — spend
+   * decisions never read it, the ledger decides money.
+   */
+  merchantBindings?: Record<string, string>;
+  /**
    * The buyer's own escrow rules — enforced inside paydlux_buy and the SDK
    * agent before any signature, not by a tool the agent may skip (PDX-01/04,
    * Dec 2026 audit). Defaults live in reviewSellerEscrowTerms: the seller must
@@ -76,6 +84,7 @@ export const DEFAULT_POLICY: Policy = {
   maxLiveMandates: 1,
   categories: {},
   payeeCategory: {},
+  merchantBindings: {},
 };
 
 /** A category name is rendered into HTML and stored in a config file, so it is
@@ -95,6 +104,23 @@ export type SpendEvent = {
 };
 
 export type Verdict = { ok: true } | { ok: false; rule: string; detail: string };
+
+/**
+ * The ONE plain-domain rule (merchant-id). Lives in policy.ts because this
+ * module is dependency-free by design and merchant-id.ts imports it back —
+ * stated once, enforced in the sanitizer AND in the fetch gate.
+ * v1 ASCII: labels of letters/digits/hyphen, at least one dot, no IP
+ * literals, no underscores, no ports, no paths. Unicode/punycode is a
+ * deliberate later step — homoglyph domains are a display decision, not an
+ * afterthought.
+ */
+const MERCHANT_DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+export function normalizeMerchantDomain(raw: unknown): string | null {
+  const d = String(raw ?? "").trim().toLowerCase().replace(/\.+$/, ""); // trailing root dot is the same name
+  if (!d || d.length > 253 || d.includes("_") || d.includes(":") || d.includes("/")) return null;
+  if (/^\d+$/.test(d.replace(/\./g, ""))) return null; // numeric literals are IPs wearing a dot
+  return MERCHANT_DOMAIN_RE.test(d) ? d : null;
+}
 
 export class PolicyEngine {
   private events: SpendEvent[] = [];
@@ -153,12 +179,13 @@ export class PolicyEngine {
       // A category/payee bag that is not an object would be rebuilt as EMPTY
       // by the sanitizers below — silently deleting every bucket the owner
       // set. That is a loosening, so the bag is ignored instead.
-      if ((k === "categories" || k === "payeeCategory") && !isPlain(v)) continue;
+      if ((k === "categories" || k === "payeeCategory" || k === "merchantBindings") && !isPlain(v)) continue;
       if ((k === "allowlist" || k === "denylist") && !Array.isArray(v)) continue;
       // A payee map with ZERO usable account keys is a garbage push, not an
       // instruction to unmap everyone; clearing all is an explicit {} push.
       // (Mixed maps — good ids plus junk — keep the filter-what-survives rule.)
       if (k === "payeeCategory" && Object.keys(v).length && !Object.keys(v).some(isAccount)) continue;
+      if (k === "merchantBindings" && Object.keys(v).length && !Object.keys(v).some(isAccount)) continue;
       (clean as any)[k] = v;
     }
     const merged: Policy = { ...this.policy, ...clean };
@@ -204,6 +231,16 @@ export class PolicyEngine {
       if (key && cats[key]) map[payee] = key;
     }
     merged.payeeCategory = map;
+    // Verified-domain records: keep only account→plain-domain pairs. A junk
+    // entry is a display artifact dropped, never a money rule — but a domain
+    // this engine cannot re-check must never reach a screen either.
+    const binds: Record<string, string> = {};
+    for (const [payee, dom] of Object.entries(merged.merchantBindings ?? {})) {
+      if (!isAccount(payee)) continue;
+      const d = normalizeMerchantDomain(dom);
+      if (d) binds[payee] = d;
+    }
+    merged.merchantBindings = binds;
     // Final gate: even a push whose every key passed alone can arrive at a
     // contradiction after merging (base tightened below a category ceiling
     // that stayed). What we cannot vouch for wholesale, we do not apply:
@@ -365,6 +402,10 @@ export function policyFaults(p: Partial<Policy>): string {
   for (const list of ["allowlist", "denylist"] as const)
     if (p[list] !== undefined && (!Array.isArray(p[list]) || !p[list]!.every(isAccount)))
       return bad(list, p[list], "an array of Stellar account ids");
+  if (p.merchantBindings !== undefined && (typeof p.merchantBindings !== "object" || p.merchantBindings === null || Array.isArray(p.merchantBindings)
+    || Object.keys(p.merchantBindings).some((a) => !isAccount(a))
+    || Object.values(p.merchantBindings).some((d) => normalizeMerchantDomain(d) === null)))
+    return bad("merchantBindings", p.merchantBindings, "an object mapping Stellar account ids to plain domains");
   if (p.payeeCategory !== undefined && (typeof p.payeeCategory !== "object" || p.payeeCategory === null || Array.isArray(p.payeeCategory) || Object.keys(p.payeeCategory).some((a) => !isAccount(a))))
     return bad("payeeCategory", p.payeeCategory, "an object keyed by Stellar account ids");
   // A category bag that is not an object would be silently REBUILT as empty by

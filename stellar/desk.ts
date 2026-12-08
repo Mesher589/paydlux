@@ -21,6 +21,7 @@ import type { StellarVault } from "./vault.ts";
 import type { PolicyEngine, Policy } from "./policy.ts";
 import { checkCap } from "./caps.ts";
 import { DEFAULT_POLICY, normalizeCategory } from "./policy.ts";
+import { verifyBinding } from "./merchant-id.ts";
 import { portalPage, rulesPage } from "./portal.ts";
 import {
   createApprovalChallenge, submitApproved, challengeQrPayload,
@@ -645,12 +646,19 @@ export class ApprovalDesk {
       if (droppedMap.has(payee)) continue;
       payeeCategory[payee] = renamed.get(name) ?? name;
     }
+    // A wallet leaving the map also leaves the verified-identity record: the
+    // screen must never badge a payee the operator stopped tracking.
+    const merchantBindings: Record<string, string> = {};
+    for (const [payee, dom] of Object.entries(current.merchantBindings ?? {})) {
+      if (!droppedMap.has(payee)) merchantBindings[payee] = dom;
+    }
     const addWallet = String(form.get("newpayee") ?? "").trim().toUpperCase();
     const addCatForWallet = normalizeCategory(form.get("newpayee_cat"));
     if (isAccountId(addWallet) && addCatForWallet && categories[addCatForWallet]) {
       payeeCategory[addWallet] = addCatForWallet;
     }
     next.payeeCategory = payeeCategory;
+    next.merchantBindings = merchantBindings;
 
     const policy = engine.update(next);
     console.log(`[desk] spending rules updated (${action}): max ${policy.maxPerPayment}, daily ${policy.dailyBudget}, `
@@ -1138,9 +1146,31 @@ export class ApprovalDesk {
           const form = new URLSearchParams(body);
           const action = form.get("action") ?? "save";
           const policy = this.applyRules(action, form);
+          // merchant-id: an optional domain typed beside the wallet. We ask
+          // that domain ONCE, now: https://domain/.well-known/paydlux.json,
+          // and only a signature FROM THIS WALLET OVER THIS DOMAIN lands in
+          // the record. Anything else is a note on the page — the wallet may
+          // be categorised (a spend rule we verified ourselves), but the
+          // identity badge only appears when the domain vouched for it.
+          let bindState = "";
+          const mapWallet = String(form.get("newpayee") ?? "").trim().toUpperCase();
+          const mapDomainRaw = String(form.get("newpayee_dom") ?? "").trim();
+          if (action === "map" && isAccountId(mapWallet) && mapDomainRaw && this.cfg.policy) {
+            const v = await verifyBinding(mapDomainRaw, this.cfg.vault.network === "public" ? "public" : "testnet");
+            if (v.status === "bound" && v.account === mapWallet) {
+              this.cfg.policy.update({ merchantBindings: { ...(this.cfg.policy.policy.merchantBindings ?? {}), [mapWallet]: v.domain } });
+              console.log(`[desk] merchant identity verified: ${v.account} ↔ ${v.domain}`);
+            } else {
+              bindState = v.status === "bound" ? "wrongaccount" : v.status; // unbound | invalid | refused
+              console.log(`[desk] merchant verification ${bindState}${"reason" in v ? ` — ${v.reason}` : ""} (${mapDomainRaw})`);
+            }
+          }
           this.rulesSavedAt = Date.now();
-          this.cfg.onPolicyChange?.(policy);
-          res.writeHead(303, { location: "/rules" + (presented ? `?k=${encodeURIComponent(presented)}` : "") });
+          this.cfg.onPolicyChange?.(this.cfg.policy?.policy ?? policy);
+          const rp = new URLSearchParams();
+          if (presented) rp.set("k", presented);
+          if (bindState) rp.set("bind", bindState);
+          res.writeHead(303, { location: "/rules" + (rp.toString() ? `?${rp}` : "") });
           res.end();
           return;
         }

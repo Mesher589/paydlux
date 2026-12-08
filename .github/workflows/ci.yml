@@ -47,6 +47,8 @@ jobs:
         run: npx tsx stellar/op-set-check.ts
       - name: customer transaction export — read-only, honest verdicts, 0600 (P2)
         run: npx tsx stellar/export-check.ts
+      - name: merchant identity — domain bindings, tamper refusals, SSRF gates (P2)
+        run: npx tsx stellar/merchant-id-check.ts
       - name: vault-shape auditor — the boot gate's rules (P0.5)
         run: npx tsx stellar/vault-shape-check.ts
       - name: 'key-file law: 0600, O_NOFOLLOW, atomic writes (P0.5)'

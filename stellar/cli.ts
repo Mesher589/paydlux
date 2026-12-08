@@ -1413,6 +1413,12 @@ const HELP = `paydlux — get paid by AI agents, with a human in the loop.
       every tx hash — reads only, never a key). Writes PREFIX.csv and
       PREFIX.json, both 0600, both with explorer links. Refuses to overwrite
       without --force. (--db defaults to $PAYDLUX_STATE_DB.)
+  paydlux merchant bind --domain D --keyfile F [--mainnet]
+      merchant identity without KYC: prints the binding file your account
+      signs for your domain — publish it at https://D/.well-known/paydlux.json
+      and buyers see "D domain-verified" where they used to see a bare
+      address. (verify --domain D [--account G…] checks any claim, including
+      yours; a binding proves domain control, never endorsement.)
   paydlux check <url> [--pay] [--file ./paydlux-vault.json]
       before your agent pays a stranger's 402 endpoint: ask shows what a
       verified check costs; --pay runs our probe and prints the verdict
@@ -1795,6 +1801,7 @@ export async function main() {
   if (cmd === "escrow") return escrow();
   if (cmd === "caps") return capsCmd();
   if (cmd === "export") return exportCmd();
+  if (cmd === "merchant") return merchantCmd();
   if (cmd === "mcp") return startMcp();
   if (cmd === "agent-config") return agentConfig();
   bad(`unknown command "${cmd}".\n\n${HELP}`);
@@ -1952,6 +1959,54 @@ async function exportCmd() {
     for (const r of badLedger) console.log(`  ! ${r.id} (${r.our_state}) ledger says ${r.ledger}: ${r.ledger_detail}${r.tx_hash ? ` — ${explorer(r.tx_hash)}` : ""}`);
   } else console.log("note: run with --verify to ask the ledger about every hash (reads only — never touches a key or the store).");
   console.log(`wrote ${csvPath} and ${jsonPath} (0600 — purchase history).`);
+}
+
+/**
+ * merchant-id (P2, owner decision 2026-12-08): domain-bound merchant
+ * identity, no KYC, no directory, no new trust — the proof is a file the
+ * merchant's own account signed, published on the merchant's own domain.
+ *   bind   produces /.well-known/paydlux.json from a 0600 key file;
+ *   verify asks a domain, over the guarded wire, who it is for.
+ * A bound line means: this account's key vouched for this domain. It never
+ * means the business is good, and it never moves a spend decision.
+ */
+async function merchantCmd() {
+  const { createBinding, verifyBinding, WELL_KNOWN_PATH } = await import("./merchant-id.ts");
+  const sub = process.argv[3];
+  const network = flag("mainnet") ? "public" : "testnet"; // testnet-first, like every new surface
+  if (sub === "bind") {
+    // MERCHANT SIDE: produce the file to publish. The seed signs a binding
+    // for its OWN account — read from a 0600 key file, never from argv
+    // (shell history is a leak, and `ps` is a window).
+    const domain = arg("domain");
+    if (!domain) bad("usage: paydlux merchant bind --domain shop.example --keyfile paydlux-seller.json [--mainnet]");
+    const kf = arg("keyfile");
+    if (!kf) bad("--keyfile: the 0600 config holding the payee seed (a sell config works: its payee.seed signs)");
+    const cfg = loadKeyJson(kf);
+    const seed = typeof cfg === "string" ? cfg : cfg.payee?.seed ?? cfg.seed ?? cfg.keys?.agent;
+    if (typeof seed !== "string") bad(`${kf} has no payee.seed / seed / keys.agent to sign with`);
+    const made = createBinding({ seed, domain, network });
+    if ("error" in made) bad(made.error);
+    if (cfg.payee?.address && cfg.payee.address !== made.file.account)
+      bad(`${kf}: payee.address is ${cfg.payee.address} but the seed signs for ${made.file.account} — one config, one identity, fix the config before publishing a half-true binding`);
+    console.log(JSON.stringify(made.file, null, 2));
+    console.log(`\nPublish this file, publicly readable, at:  https://${made.file.domain}${WELL_KNOWN_PATH}`);
+    console.log(`The domain must also keep serving https — a binding is only as live as its URL.`);
+    console.log(`Re-check any time with:  paydlux merchant verify --domain ${made.file.domain}${network === "public" ? " --mainnet" : ""}`);
+    return;
+  }
+  if (sub === "verify") {
+    const domain = arg("domain");
+    if (!domain) bad("usage: paydlux merchant verify --domain shop.example [--account G…] [--mainnet]");
+    const v = await verifyBinding(domain, network);
+    if (v.status !== "bound") { console.log(`NOT VERIFIED (${v.status}): ${v.reason}`); process.exit(1); }
+    const want = arg("account");
+    console.log(`BOUND: ${v.account} ↔ https://${v.domain} on ${v.network === "public" ? "mainnet" : "testnet"}`);
+    console.log("This proves the account's key vouched for the domain. It does not endorse the business.");
+    if (want && want.toUpperCase() !== v.account) { console.log(`\nMISMATCH: you expected ${want.toUpperCase()} — the binding names ${v.account} instead.`); process.exit(1); }
+    return;
+  }
+  bad("paydlux merchant — bind: publish a domain↔account binding file for your own domain; verify: check one. See the help.");
 }
 
 // Run only when this file is the entry point, so importing it in a test is safe.

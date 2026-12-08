@@ -64,6 +64,15 @@ export function rulesPage(policy: Policy, spent: { total: number; byCategory: Re
     ? cats.map(([name, rule]) => categoryRow(name, rule, policy, spent.byCategory[name] ?? 0)).join("\n")
     : `<tr><td colspan="5" class="empty">no categories — every seller shares the daily budget</td></tr>`;
   const mapped = Object.entries(policy.payeeCategory ?? {});
+  const binds = policy.merchantBindings ?? {};
+  const bindState = /[?&]bind=([^&]+)/.exec(qs)?.[1] ?? "";
+  const bindBanner = bindState
+    ? `<p class="note"><b>domain not recorded:</b> ${bindState === "wrongaccount"
+        ? "the binding file verifies, but for a DIFFERENT wallet than the one you mapped — nothing was stored."
+        : bindState === "unbound" ? "the domain has no binding file yet (that only says the domain made no claim — nothing about the merchant)."
+        : bindState === "invalid" ? "the domain's binding file failed verification — it is broken or tampered with."
+        : "the domain could not be fetched safely (http-only, unresolvable, or a private target)."} The wallet mapping itself saved; the verified badge did not.</p>`
+    : "";
   return `<!doctype html><html><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Paydlux — spending rules</title>
@@ -103,15 +112,19 @@ tighter than the limits above — it can never raise them.</p>
 </div>
 
 <h2>Which wallet is in which category</h2>
+${bindBanner}
 ${mapped.length
   ? `<table class="map"><thead><tr><th>wallet</th><th>category</th></tr></thead><tbody>
-${mapped.map(([payee, name]) => `<tr><td class="tx">${esc(payee)}</td><td>${esc(name)}`
+${mapped.map(([payee, name]) => `<tr><td class="tx">${esc(payee)}${binds[payee]
+    ? ` <span class="saved" title="a binding file signed by this wallet was found at https://${esc(binds[payee])}/.well-known/paydlux.json at map time — domain control, not an endorsement">${esc(binds[payee])} ✓ domain-verified</span>`
+    : ` <span class="empty" title="this wallet has no verified domain">domain not verified</span>`}</td><td>${esc(name)}`
   + ` <button class="no mini" data-del="${esc(payee)}" data-map="1">Remove</button></td></tr>`).join("\n")}
 </tbody></table>`
   : `<p class="note">Nothing categorised yet. Add a wallet below to cap it on its own.</p>`}
 <div class="addcat">
   <input name="newpayee" placeholder="G… wallet address" maxlength="56" spellcheck="false" autocomplete="off">
   <input name="newpayee_cat" placeholder="category" maxlength="32" spellcheck="false" autocomplete="off">
+  <input name="newpayee_dom" placeholder="domain, e.g. shop.example (optional — we verify it)" maxlength="253" spellcheck="false" autocomplete="off">
   <button class="yes" type="submit" name="action" value="map">Add</button>
 </div>
 
