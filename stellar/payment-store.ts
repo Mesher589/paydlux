@@ -50,7 +50,7 @@ export class PaymentStore {
   private db: DatabaseSync;
   readonly path: string;
 
-  constructor(path: string) {
+  constructor(path: string, opts?: { network?: "public" | "testnet" }) {
     this.path = path;
     const fresh = !existsSync(path);
     // §10: file permissions on the state store — it holds purchase history.
@@ -80,6 +80,15 @@ export class PaymentStore {
     const v = this.db.prepare("SELECT v FROM meta WHERE k='schema'").get() as { v: string } | undefined;
     if (!v) this.db.prepare("INSERT INTO meta VALUES ('schema','1')").run();
     else if (v.v !== "1") throw new Error(`payment store: schema ${v.v} not supported by this build`);
+    // Which ledger this book belongs to. The export stamps explorer links and
+    // --verify asks the right Horizon with it; a book that was told one
+    // network and is now handed another is refused, not quietly re-labelled.
+    if (opts?.network) {
+      const cur = this.db.prepare("SELECT v FROM meta WHERE k='network'").get() as { v: string } | undefined;
+      if (!cur) this.db.prepare("INSERT INTO meta VALUES ('network',?)").run(opts.network);
+      else if (cur.v !== opts.network)
+        throw new Error(`${path} was opened before for network '${cur.v}', not '${opts.network}' — refusing to mix ledgers in one book`);
+    }
     this.takeWriterHeartbeat();
   }
 

@@ -477,13 +477,13 @@ _Review note 2026-12-07: P1.2 closed with the capability registry (caps.ts + por
 
 ## P2 — Product and ecosystem readiness
 
-- [ ] Publish a clear key responsibility and non-custodial architecture guide.
-- [ ] Publish limitations of escrow and delivery attestations.
-- [ ] Add customer-facing transaction export and audit evidence.
-- [ ] Add merchant identity and allowlist management UX.
-- [ ] Establish vulnerability disclosure and security contact process.
-- [ ] Complete jurisdiction-specific legal/compliance review before commercial rollout.
-- [ ] Establish support, dispute and incident communication processes.
+- [x] Publish a clear key responsibility and non-custodial architecture guide. — `docs/KEY-RESPONSIBILITY.md` (the four keys, what each can and cannot do, the operator's honest responsibility list, the lost-key table).
+- [x] Publish limitations of escrow and delivery attestations. — `docs/LIMITATIONS.md` (attestation ≠ proof, the memo join, refund≠compensation, approval proves bytes not outcomes, external dependencies; each section ends with what to actually do).
+- [x] Add customer-facing transaction export and audit evidence. — `paydlux export [--verify]`: every payment row with OUR claim and the LEDGER's answer as separate columns, explorer links, 0600 outputs, strict read-only (a live seller keeps its writer lock — proven), overwrite refused. Suite `export-check` (19) in CI, incl. the real forever-testnet clawback tx verdicting `ON_LEDGER_NOT_OUR_MONEY` exactly per P0.6 doctrine.
+- [ ] Add merchant identity and allowlist management UX. — categories and wallet→category ceilings exist and are editable on the desk rules page; the product decision (what a "verified merchant" identity means for v1) precedes more UI.
+- [x] Establish vulnerability disclosure and security contact process. — `SECURITY.md`: two contacts, 3-day acknowledgement, scope ranked by drain-order, safe-harbor clause for good-faith testnet research, public post-mortems with reporter credit (three already published).
+- [ ] Complete jurisdiction-specific legal/compliance review before commercial rollout. — needs a lawyer, not code; parked until commercial rollout is real.
+- [x] Establish support, dispute and incident communication processes. — `docs/SUPPORT.md`: what support can honestly promise (never money-movement), disputes resolved by the escrow design itself (refund right; we attest, we never arbitrate), and the incident ladder (STOP first, revoke links, 1-business-day response, advisory wording, public close in SECURITY.md).
 
 ## Deferred — Option B and additional rails
 

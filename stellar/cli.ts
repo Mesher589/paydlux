@@ -1407,6 +1407,12 @@ const HELP = `paydlux — get paid by AI agents, with a human in the loop.
       the approval links as revocable capabilities: each issued link is its
       own row; revoking kills it on the desk's next request, no restart.
       (--file picks the seller config; the registry lives beside it.)
+  paydlux export [--db PATH] [--out PREFIX] [--verify] [--force]
+      your purchases on one page: every payment the state book holds, OUR
+      claim next to the LEDGER's answer (--verify re-asks the ledger about
+      every tx hash — reads only, never a key). Writes PREFIX.csv and
+      PREFIX.json, both 0600, both with explorer links. Refuses to overwrite
+      without --force. (--db defaults to $PAYDLUX_STATE_DB.)
   paydlux check <url> [--pay] [--file ./paydlux-vault.json]
       before your agent pays a stranger's 402 endpoint: ask shows what a
       verified check costs; --pay runs our probe and prints the verdict
@@ -1788,6 +1794,7 @@ export async function main() {
   if (cmd === "usdc") return usdc();
   if (cmd === "escrow") return escrow();
   if (cmd === "caps") return capsCmd();
+  if (cmd === "export") return exportCmd();
   if (cmd === "mcp") return startMcp();
   if (cmd === "agent-config") return agentConfig();
   bad(`unknown command "${cmd}".\n\n${HELP}`);
@@ -1828,6 +1835,123 @@ function agentConfig() {
   console.log(`  it holds: the agent seed, and public keys for the human signers. Nothing else.`);
   console.log(`  run the MCP server with: paydlux mcp --file ${out}`);
   console.log(`  keep ${src} (with the human seeds) on your own machine only.`);
+}
+
+/**
+ * `paydlux export` — the customer's transaction export and audit evidence (P2).
+ * One page: every payment this machine's state book holds, OUR claim in one
+ * column and the LEDGER's answer next to it. Reads the SQLite store strictly
+ * read-only — a live seller keeps its writer lock and never notices — and the
+ * output files are 0600, because purchase history is exactly what the state
+ * file's permission rule exists for.
+ *
+ * The verdicts never embellish our own book: SETTLED requires the ledger to
+ * show a successful transaction containing our money (same rule as
+ * reconcileStore, same list from op-set.ts); right-sender-wrong-thing is
+ * ON_LEDGER_NOT_OUR_MONEY; absence is NOT_SEEN, never "failed"; a fetch that
+ * could not ask is UNVERIFIED, never guessed.
+ */
+async function exportCmd() {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { RECONCOGNISED_PAYMENT_OPS } = await import("./op-set.ts");
+  const dbPath = arg("db") ?? process.env.PAYDLUX_STATE_DB;
+  if (!dbPath) bad("no state book. Point --db at PAYDLUX_STATE_DB (the file `paydlux mcp` was given), see docs/DEPLOYMENT.md.");
+  if (!existsSync(dbPath)) bad(`no state book at ${dbPath}`);
+  let db: any;
+  try { db = new DatabaseSync(dbPath, { readOnly: true }); }
+  catch (e) { bad(`cannot open ${dbPath} read-only: ${(e as Error).message}`); }
+
+  const meta = (k: string) => (db.prepare("SELECT v FROM meta WHERE k=?").get(k) as any)?.v ?? null;
+  if (meta("schema") !== "1") bad(`state book schema '${meta("schema")}' is not readable by this build`);
+  const flagNet = flag("mainnet") ? "public" : flag("testnet") ? "testnet" : null;
+  const bookNet = meta("network");
+  if (bookNet && flagNet && flagNet !== bookNet)
+    bad(`this book belongs to '${bookNet}' — you asked to verify against '${flagNet}'. Refusing; a transaction that exists on one ledger proves nothing on the other.`);
+  const network = (bookNet ?? flagNet ?? "testnet") as "public" | "testnet";
+  if (!bookNet) console.log(`note: this book predates network stamping; assuming ${network} (override with --mainnet/--testnet).`);
+  const horizon = network === "public" ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org";
+  const explorer = (hash: string) => `https://stellar.expert/explorer/${network === "public" ? "public" : "testnet"}/transaction/${hash}`;
+
+  const rows = db.prepare("SELECT * FROM payments ORDER BY created_at").all() as any[];
+  const reservations = db.prepare("SELECT * FROM reservations WHERE state IN ('held','parked') ORDER BY created_at").all() as any[];
+  db.close();
+
+  const verify = flag("verify");
+  const evidence: any[] = [];
+  for (const r of rows) {
+    const rec: any = {
+      id: r.id, created_at: new Date(r.created_at).toISOString(), updated_at: new Date(r.updated_at).toISOString(),
+      our_state: r.state, paying_account: r.account, amount: r.amount, asset: r.asset, url: r.url,
+      idempotency_key: r.idem_key, payload_hash: r.payload_hash,
+      tx_hash: r.tx_hash, explorer: r.tx_hash ? explorer(r.tx_hash) : null,
+      ledger: "NOT_ASKED", ledger_detail: "",
+    };
+    if (r.result_json) { try { const j = JSON.parse(r.result_json); if (j?.reason) rec.reason = String(j.reason); } catch { rec.result_json = r.result_json; } }
+    if (verify && r.tx_hash) {
+      try {
+        const t = await fetch(`${horizon}/transactions/${r.tx_hash}`, { signal: AbortSignal.timeout(15000) });
+        if (t.status === 404) { rec.ledger = "NOT_SEEN"; rec.ledger_detail = "this Horizon has never heard of the hash"; }
+        else if (!t.ok) { rec.ledger = "UNVERIFIED"; rec.ledger_detail = `Horizon returned HTTP ${t.status}`; }
+        else {
+          const body: any = await t.json();
+          if (body?.successful === false) { rec.ledger = "FAILED"; rec.ledger_detail = "the ledger says this transaction failed"; }
+          else if (body?.successful !== true) { rec.ledger = "UNVERIFIED"; rec.ledger_detail = "ledger outcome unreadable"; }
+          else if (r.account === null || r.amount === null || r.asset === null) {
+            rec.ledger = "UNVERIFIED"; rec.ledger_detail = "settled, but the row lacks the money's identity to match against";
+          } else {
+            const opsRes = await fetch(`${horizon}/transactions/${r.tx_hash}/operations?limit=200`, { signal: AbortSignal.timeout(15000) });
+            if (!opsRes.ok) { rec.ledger = "UNVERIFIED"; rec.ledger_detail = `operations unreadable (HTTP ${opsRes.status})`; }
+            else {
+              const ops = ((await opsRes.json()) as any)?._embedded?.records ?? [];
+              const code = String(r.asset).split(":")[0];
+              const issuer = String(r.asset).split(":")[1];
+              const hit = ops.some((o: any) =>
+                RECONCOGNISED_PAYMENT_OPS.includes(o.type) &&
+                (o.from ?? o.source_account) === r.account &&
+                Math.abs(Number(o.amount ?? o.num ?? NaN) - Number(r.amount)) < 1e-7 &&
+                (code === "XLM" && o.asset_type === "native" ||
+                 (o.asset_code === code && (issuer === undefined || o.asset_issuer === issuer))));
+              rec.ledger = hit ? "SETTLED" : "ON_LEDGER_NOT_OUR_MONEY";
+              rec.ledger_detail = hit ? "successful transaction containing our money"
+                : `successful transaction, ${ops.length} operation(s), none matching our money`;
+            }
+          }
+        }
+      } catch (e) { rec.ledger = "UNVERIFIED"; rec.ledger_detail = `could not ask: ${(e as Error).message.slice(0, 80)}`; }
+    }
+    evidence.push(rec);
+  }
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  const prefix = arg("out") ?? `paydlux-export-${network}-${stamp}`;
+  const [csvPath, jsonPath] = [`${prefix}.csv`, `${prefix}.json`];
+  if ((existsSync(csvPath) || existsSync(jsonPath)) && !flag("force"))
+    bad(`${csvPath} / ${jsonPath} already exist. --force overwrites; --out picks another name.`);
+
+  const cols = ["id", "created_at", "updated_at", "our_state", "ledger", "ledger_detail", "paying_account",
+    "amount", "asset", "tx_hash", "explorer", "url", "reason", "idempotency_key", "payload_hash"];
+  const esc = (v: unknown) => { const s = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const csv = cols.join(",") + "\n" + evidence.map((r) => cols.map((c) => esc(r[c])).join(",")).join("\n") + "\n";
+  const count = (k: string) => evidence.reduce((n, r) => n + (r.our_state === k ? 1 : 0), 0);
+  const summary = {
+    made_at: new Date().toISOString(), network, state_db: dbPath,
+    payments: evidence.length,
+    our_states: Object.fromEntries([...new Set(evidence.map((r) => r.our_state))].map((s) => [s, evidence.filter((r) => r.our_state === s).length])),
+    ledger_verdicts: verify ? Object.fromEntries([...new Set(evidence.map((r) => r.ledger))].map((s) => [s, evidence.filter((r) => r.ledger === s).length])) : null,
+    open_reservations: reservations.map((z: any) => ({ payment_id: z.payment_id, account: z.account, amount: z.amount, state: z.state })),
+    doctrine: "our_state is this book's claim; ledger is the answer we asked the ledger to give. They are kept side by side, and only the ledger's word settles.",
+  };
+  writeFileSync(csvPath, csv, { mode: 0o600 });
+  writeFileSync(jsonPath, JSON.stringify({ summary, payments: evidence }, null, 2), { mode: 0o600 });
+  try { chmodSync(csvPath, 0o600); chmodSync(jsonPath, 0o600); } catch { /* best effort, same as the store */ }
+
+  console.log(`exported ${evidence.length} payment(s) — settled-by-us: ${count("CONFIRMED")}, awaiting/parked: ${count("AWAITING_APPROVAL")}, other: ${evidence.length - count("CONFIRMED") - count("AWAITING_APPROVAL")}`);
+  if (verify) {
+    const badLedger = evidence.filter((r) => r.ledger === "FAILED" || r.ledger === "ON_LEDGER_NOT_OUR_MONEY" || r.ledger === "NOT_SEEN" || r.ledger === "UNVERIFIED");
+    console.log(`ledger verdicts: ${[...new Set(evidence.map((r) => r.ledger))].map((s) => `${s}=${evidence.filter((r) => r.ledger === s).length}`).join(", ")}`);
+    for (const r of badLedger) console.log(`  ! ${r.id} (${r.our_state}) ledger says ${r.ledger}: ${r.ledger_detail}${r.tx_hash ? ` — ${explorer(r.tx_hash)}` : ""}`);
+  } else console.log("note: run with --verify to ask the ledger about every hash (reads only — never touches a key or the store).");
+  console.log(`wrote ${csvPath} and ${jsonPath} (0600 — purchase history).`);
 }
 
 // Run only when this file is the entry point, so importing it in a test is safe.

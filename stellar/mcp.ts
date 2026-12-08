@@ -406,7 +406,7 @@ export function buildServer(cfg: Cfg): McpServer {
   let store: PaymentStore | null = null;
   const storePath = process.env.PAYDLUX_STATE_DB;
   if (storePath && !cfg.readOnly) {
-    try { store = new PaymentStore(storePath); }
+    try { store = new PaymentStore(storePath, { network: cfg.network as "public" | "testnet" }); }
     catch (e) { console.error(`paydlux mcp: PAYDLUX_STATE_DB=${storePath} refused to open — ${(e as Error).message}`); process.exit(1); }
     let reseeded = 0;
     for (const p of store.recoverOpen()) {
