@@ -17,6 +17,13 @@ thing you bought provably arrives.
 **Homepage: [paydlux.com](https://paydlux.com)** — product, pricing and the
 live demo. Source: this repo. Docs and setup: below.
 
+**Not a programmer?** Start at [`docs/OPERATOR-TUTORIAL.md`](docs/OPERATOR-TUTORIAL.md)
+— install → setup → sell → backups → disaster rehearsal → lost phone, every
+screen explained, in the order you actually do it. The rest of `docs/`
+goes deeper: `DEPLOYMENT.md` (operations), `KEY-RESPONSIBILITY.md` (who
+holds what, in plain words), `LIMITATIONS.md` (what is not protected),
+`SUPPORT.md`, `VAULT-ROTATION.md` (when a key is lost).
+
 ## Install
 
 The published package is [`@paydlux/agent`](https://www.npmjs.com/package/@paydlux/agent)
