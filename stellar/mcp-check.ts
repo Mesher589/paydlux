@@ -55,6 +55,30 @@ if (!existsSync(VAULT_FILE)) {
   process.exit(1);
 }
 const VAULT_JSON = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
+if (VAULT_JSON.network !== "testnet") {
+  console.log(`FAIL  vault ${VAULT_FILE} is on '${VAULT_JSON.network}', not testnet — ` +
+    `this check must never drive a real vault. Set PAYDLUX_CHECK_VAULT to a testnet vault.`);
+  process.exit(1);
+}
+
+// Startup preflight: spawn the server once with stdin closed and see if it comes up.
+// A server that refuses to boot (on-chain shape mismatch, unreadable key file) closes
+// the transport and the client only ever sees "MCP error -32000: Connection closed" —
+// the real reason dies in stderr, which the MCP transport here ignores on purpose.
+// Run it once, loudly, first; then the MCP session below only tests MCP.
+{
+  const probeDir = mkdtempSync(join(tmpdir(), "pdlx-mcpprobe-"));
+  const probe = spawnSync(TSX, [SERVER, "--file", VAULT_FILE, "--allow-legacy-vault"], {
+    cwd: ROOT, encoding: "utf8", input: "",
+    env: { ...process.env, PAYDLUX_STATE_DB: join(probeDir, "probe.db") },
+  });
+  if (probe.status !== 0) {
+    const reason = (probe.stderr ?? "").split("\n").filter((l) => l.trim()).slice(-4).join("\n");
+    console.log(`FAIL  server refused to start (exit ${probe.status}):\n${reason}`);
+    process.exit(1);
+  }
+  rmSync(probeDir, { recursive: true, force: true });
+}
 
 const client = connect(["--file", VAULT_FILE, "--allow-legacy-vault"], { PAYDLUX_STATE_DB: join(mkdtempSync(join(tmpdir(), "pdlx-mcpchk-")), "state.db") });
 await (client as any).ready;
