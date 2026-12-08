@@ -6,8 +6,9 @@
 // with ERR_MODULE_NOT_FOUND for every user. This check runs the built output the
 // way a user does, so the class of bug cannot come back.
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 const DIST = new URL("../dist/", import.meta.url).pathname;
 
@@ -88,6 +89,35 @@ try {
   donateHelp = String(e.stdout || "") + String(e.stderr || "");
 }
 ok("donate --help mentions --usdc", donateHelp.includes("--usdc"), donateHelp.slice(0, 120));
+
+// 4b. Drill findings 2026-12-08, pinned so they cannot ship again.
+// (a) `caps issue` must print a URL the operator can OPEN. A literal
+//     <desk-url> stranded the operator mid-drill.
+{
+  const dir = mkdtempSync(join(tmpdir(), "paydlux-distcaps-"));
+  const vf = join(dir, "paydlux-vault.json");
+  writeFileSync(vf, "{}", { mode: 0o600 });
+  const out = execFileSync(process.execPath, [join(DIST, "cli.js"), "caps", "issue", "--file", vf, "--label", "dist"], { encoding: "utf8", timeout: 30_000 });
+  ok("caps issue prints an openable URL, never <desk-url>", !out.includes("<desk-url>") && out.includes("http://127.0.0.1:4022/?k="), out.slice(0, 200));
+  const out2 = execFileSync(process.execPath, [join(DIST, "cli.js"), "caps", "issue", "--file", vf, "--desk-url", "https://desk.example", "--label", "dist2"], { encoding: "utf8", timeout: 30_000 });
+  ok("caps issue honours --desk-url", out2.includes("https://desk.example/?k="), out2.slice(0, 200));
+}
+// (b) setup must NAME a key-shaped answer as a key and stop — fail-closed at
+//     the prompt, before any file or network. The operator pasted a seed into
+//     the token prompt and got an SDK error string instead of a warning.
+{
+  const dir = mkdtempSync(join(tmpdir(), "paydlux-distsetup-"));
+  let refused = "";
+  try {
+    execFileSync(process.execPath, [join(DIST, "cli.js"), "setup", "--file", join(dir, "v.json"),
+      "--token", "S" + "A".repeat(55), "--max", "10", "--daily", "10"], { encoding: "utf8", timeout: 30_000 });
+    ok("setup refuses a key-shaped token", false, "exit 0 — it ACCEPTED a seed-shaped token");
+  } catch (e: any) {
+    refused = String(e.stdout || "") + String(e.stderr || "");
+    ok("setup refuses a key-shaped token", /KEY-shaped/.test(refused), refused.slice(0, 160));
+  }
+  ok("refusal happens before any vault file is written", !existsSync(join(dir, "v.json")));
+}
 
 console.log(fails === 0 ? "\nALL CHECKS PASSED" : `\n${fails} CHECK(S) FAILED`);
 process.exit(fails === 0 ? 0 : 1);

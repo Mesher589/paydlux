@@ -841,9 +841,20 @@ async function setup() {
     if (!/^y(es)?$/i.test(ans.trim())) { console.log("keeping the existing vault."); rl.close(); return; }
   }
 
-  const code = ((arg("token") ?? await ask("token for your payments", mainnet ? "USDC" : "AGPAY")) || "AGPAY").toUpperCase();
-  const budget = Number(arg("max") ?? await ask("max per payment", mainnet ? "2" : "10"));
-  const daily = Number(arg("daily") ?? await ask("daily budget", mainnet ? "10" : "50"));
+  // Drill finding 2026-12-08: an operator with no context will paste whatever
+  // they think is wanted — including a key. Say what each answer IS, refuse
+  // key-shaped input LOUDLY, and never treat it as data. (The asset-code
+  // validator rejected the pasted seed fail-closed that night; this makes the
+  // refusal say what actually happened instead of an SDK error string.)
+  const notAKey = (label: string, v: string) => {
+    if (/^S[A-Z2-7]{55}$/.test(v) || /^G[A-Z2-7]{55}$/.test(v) || /^[0-9a-fA-F]{64}$/.test(v))
+      bad(`${label}: that is a KEY-shaped string. A paydlux prompt never asks for a key — keys live in 0600 files. Nothing was stored or sent. This prompt wants: ${label}`);
+    return v;
+  };
+  const code = notAKey("token CODE — e.g. USDC, XLM, or your asset's 1-12 character code",
+    ((arg("token") ?? await ask(`token CODE for your payments (not a key — e.g. USDC or XLM${mainnet ? "" : ", or just Enter for the demo AGPAY"})`, mainnet ? "USDC" : "AGPAY")) || "AGPAY").toUpperCase());
+  const budget = Number(arg("max") ?? await ask("max per payment — a plain number, in your token", mainnet ? "2" : "10"));
+  const daily = Number(arg("daily") ?? await ask("daily budget — a plain number, in your token", mainnet ? "10" : "50"));
   // XLM is a first-class settlement asset now, not a fallback. It is the
   // cheapest way to take real money: no trustline for the buyer, no issuer to
   // trust, and a visitor can fund a wallet from any exchange in one step.
@@ -1767,9 +1778,17 @@ async function capsCmd() {
     const ttl = arg("ttl-days") !== undefined ? Number(arg("ttl-days")) : undefined;
     if (ttl !== undefined && !(ttl > 0)) bad("--ttl-days must be a positive number");
     const c = issueCap(file, { label: arg("label") ?? "cli-issued", ttlDays: ttl });
+    // The operator must be able to OPEN what we just minted. A literal
+    // <desk-url> strand a stranger (drill finding 2026-12-08): default to the
+    // desk `paydlux sell` actually binds by default, name the assumption, and
+    // say how to override it.
+    const base = arg("desk-url") ?? process.env.PAYDLUX_DESK_URL ?? "http://127.0.0.1:4022";
+    const assumed = !arg("desk-url") && !process.env.PAYDLUX_DESK_URL;
     console.log(`capability ${c.id} issued.`);
-    console.log(`  approvals  <desk-url>/?k=${c.secret}`);
-    console.log(`  phone      <desk-url>/phone/?k=${c.secret}`);
+    console.log(`  approvals  ${base}/?k=${c.secret}`);
+    console.log(`  phone      ${base}/phone/?k=${c.secret}`);
+    if (assumed) console.log("  (assumed the desk on this machine's default port — remote or TLS desk? re-issue is NOT needed, just rebuild the link: same ?k= onto your desk's own address, or set PAYDLUX_DESK_URL beforehand next time)");
+    console.log("  this link prints ONCE — keep it; the registry stores only its digest.");
     console.log(c.expiresAt
       ? `  this link dies by itself at ${new Date(c.expiresAt).toISOString()}`
       : "  this link lives until you revoke it: paydlux caps revoke " + c.id);
