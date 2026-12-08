@@ -16,6 +16,33 @@ back.
 3. Start; confirm the boot output shows `vault <addr> verified on-chain` and
    the recovered-parked count you expect.
 
+## @paydlux/agent 0.1.36 — a poll never decides; only the ledger does (2026-12-08)
+
+A third external review (on 0.1.35) found three real payment-lifecycle
+defects — verified against the code before fixing, all three confirmed:
+
+- **A routine status poll could record a pending approval as DENIED.**
+  `wait_seconds:0` treated any hashless JSON body as a denial: grace
+  started, the durable row closed, a later human approval could no longer
+  settle. One classifier (`classifyStatusRecord`) now reads status bodies:
+  pending/awaiting/unknown change NOTHING; only recognised terminal
+  outcomes move money. The desk's `approved`-without-hash record — approved
+  YES, money NOT-YET — now keeps holding instead of being denied (a case
+  the report missed; caught while verifying).
+- **A success without a tx hash released the in-memory budget hold** while
+  the durable store correctly held it UNKNOWN — two books, two answers.
+  Both now hold until the ledger confirms or a definitive failure arrives.
+- **Restart skipped DECIDED reservations inside their grace** while the
+  durable held-total counted them — the double-spend window. Recovery now
+  restores every live reservation with its ORIGINAL deadline
+  (`ReservationBook.reseed`): a restart never re-dates someone's grace.
+- Reconciliation now requires `successful === true` explicitly (missing or
+  malformed is never "not failed"). Lockfile version synchronised.
+
+New pinned checks: 11 lifecycle verdicts + 5 recovery/fail-closed cases.
+Rollback: 0.1.35 reads this version's state DB unchanged (no schema
+change); rolling back restores the old, weaker behavior — not recommended.
+
 ## @paydlux/agent 0.1.35 — the human approves bytes; the ledger answers for money (2026-12-08)
 
 Closes the last open P0 (P0.6) and ships the customer truth layer (P2).

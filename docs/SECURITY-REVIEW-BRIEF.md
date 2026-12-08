@@ -77,6 +77,38 @@ first, 90 days or fix-merge, whichever earlier. Public credit welcome.
 
 ## Response log (maintained by the maintainers)
 
+- 2026-12-08 — A third external pass (on `0.1.35`) reported three P0s on the
+  payment lifecycle, one P1, two P2s. ALL THREE P0s VERIFIED AGAINST THE CODE
+  BEFORE ANY FIX — and each was real. (i) The default `wait_seconds:0` status
+  poll read "a JSON body without a hash" as a DENIAL: a routine poll could
+  close a pending payment's row, start its grace, and strand a human's later
+  approval with no way to settle it. The desk's `approved`-without-hash record
+  had the same disease from the affirmative side (missed by the report;
+  caught while verifying). (ii) `keepReservation()` released the IN-MEMORY
+  hold for a success-without-tx while the durable store correctly held it
+  UNKNOWN — two books, two answers, and the purchase path consults the
+  in-memory one. (iii) `recoverOpen()` skipped DECIDED reservations still
+  inside their grace while `heldTotalFor()` counts them: a restart between
+  decision and ledger confirmation under-counted the budget — the auditor's
+  SQLite reproduction was correct, including the denied-in-grace case.
+  Fixes, in the direction the report itself recommended (ambiguity holds,
+  only recognised terminal outcomes move money): ONE status classifier
+  (`agent.ts::classifyStatusRecord`) with four verdicts, unknown bodies
+  fail-closed to "waiting" and change nothing; success-without-proof now
+  keeps BOTH books holding; recovery restores every live reservation with
+  its ORIGINAL deadline (`ReservationBook.reseed` — recovery transcribes the
+  dead process's clock, it does not pardon it). P1 applied as stated:
+  `reconcileStore` now requires `successful === true` explicitly. P2
+  lockfile version synchronised; the live-testnet suite split is accepted
+  with reason (the adversarial fixtures are forever-immutable testnet
+  transactions by design — see DEPLOYMENT/docs; the suite is labelled
+  accordingly). New pinned checks: 11 lifecycle verdicts
+  (spend-account-check), 5 recovery/fail-closed cases (payment-store-check).
+  The report's closing recommendation — treat the payment state machine under
+  repeated polling, delayed settlement, crashes and restarts, not just the
+  happy path — is adopted as standing test doctrine. Independent re-test of
+  these fixes requested.
+
 - 2026-12-08 — The last open P0 (P0.6, byte/kind binding) closed: one shared
   allowed-operation-set module (`stellar/op-set.ts`) now enforced at the phone
   display, both desk verifiers, and `submitApproved` pre-submit; the ledger

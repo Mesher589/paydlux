@@ -163,6 +163,16 @@ const begin = (s: PaymentStore, key: string, amount: number, seed?: string) =>
   s2.transition((rjP as any).paymentId, "SUBMITTED", ["UNKNOWN"], { tx_hash: "3".repeat(64) });
   await reconcileStore(s2, "testnet", mk({ successful: false, ops: [{ type: "payment", from: ACCT, amount: "1.0000000", asset_type: "native" }] }));
   ok("a FAILED transaction never confirms, even with matching money", s2.findByIdem("rc-p")!.state === "SUBMITTED", s2.findByIdem("rc-p")!.state);
+  // Round-6 P1 (auditor): a body WITHOUT a `successful` field is not "not
+  // failed". Only the ledger SAYING true is a yes (submit-verdict.ts rule).
+  s2.transition((rjP as any).paymentId, "UNKNOWN", ["SUBMITTED"], { tx_hash: "4".repeat(64) });
+  await reconcileStore(s2, "testnet", ((async (u: string) =>
+    u.includes("/operations")
+      ? { ok: true, json: async () => ({ _embedded: { records: [{ type: "payment", from: ACCT, amount: "1.0000000", asset_type: "native" }] } }) }
+      : { ok: true, json: async () => ({ ledger_hash: "0".repeat(64), memo: "trust me" }) }) as unknown as typeof fetch));
+  ok("a tx body with NO `successful` field never confirms — fail-closed on ambiguity",
+    s2.findByIdem("rc-p")!.state === "UNKNOWN", s2.findByIdem("rc-p")!.state);
+  s2.transition((rjP as any).paymentId, "SUBMITTED", ["UNKNOWN"], { tx_hash: "3".repeat(64) });
   // fabricated hash #4: right money, right tx — proof at last
   await reconcileStore(s2, "testnet", mk({ ops: [{ type: "payment", from: ACCT, amount: "1.0000000", asset_type: "native" }] }));
   ok("only our own successful payment confirms (and releases)",
@@ -237,6 +247,28 @@ const begin = (s: PaymentStore, key: string, amount: number, seed?: string) =>
   s.decide("h-d", 600_000, "SUBMITTED", "f".repeat(64));
   ok("a seller-claimed hash on approval lands SUBMITTED carrying the claim — never CONFIRMED",
     s.findByIdem("ro-d")!.state === "SUBMITTED" && s.findByIdem("ro-d")!.tx_hash === "f".repeat(64), s.findByIdem("ro-d")!.state);
+  // Round-6 (auditor 6th round P0-3): a DECIDED reservation inside its grace
+  // is still live budget — heldTotalFor counts it, so a restart that skips it
+  // lets the in-memory book under-count exactly while double-spend is live.
+  const open2 = s.recoverOpen();
+  ok("recoverOpen restores the decided reservation of an approved, unconfirmed payment",
+    open2.some((r) => r.amount === 6 && r.state === "decided"), JSON.stringify(open2.map((r) => [r.amount, r.state])));
+  const e = s.beginBuy({ idemKey: "ro-e", payloadSeed: "u", account: ACCT, amount: 7, asset: "XLM", url: "https://seller.example/e" });
+  s.setHandle((e as any).paymentId, "h-e", null);
+  s.transition((e as any).paymentId, "AWAITING_APPROVAL", ["RECEIVED"]);
+  s.decide("h-e", 300_000, "DENIED"); // payment terminal, reservation in live grace
+  const open3 = s.recoverOpen();
+  ok("a DENIED payment's live grace is recovered too — the payment is terminal, the hold is not",
+    open3.some((r) => r.amount === 7 && r.state === "decided") && s.findByIdem("ro-e")!.state === "DENIED");
+  const f2 = s.beginBuy({ idemKey: "ro-f", payloadSeed: "u", account: ACCT, amount: 8, asset: "XLM", url: "https://seller.example/f" });
+  s.setHandle((f2 as any).paymentId, "h-f", null);
+  s.transition((f2 as any).paymentId, "AWAITING_APPROVAL", ["RECEIVED"]);
+  s.decide("h-f", -1, "DENIED"); // grace already over
+  ok("an expired grace is NOT resurrected — recovery keeps time, it does not extend it",
+    !s.recoverOpen().some((r) => r.amount === 8));
+  ok("the restart's total equals the durable held total, decided rows included",
+    s.recoverOpen().reduce((x, r) => x + r.amount, 0) === s.heldTotalFor(ACCT),
+    `${s.recoverOpen().reduce((x, r) => x + r.amount, 0)} vs ${s.heldTotalFor(ACCT)}`);
   s.close();
 }
 

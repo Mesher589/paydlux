@@ -25,7 +25,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { StellarVault, assetMatches, parseToken, verifyVaultShape, type Network } from "./vault.ts";
-import { PaydluxAgent, type PayResponse } from "./agent.ts";
+import { PaydluxAgent, classifyStatusRecord, type PayResponse } from "./agent.ts";
 import { guardedFetch } from "./net-guard.ts";
 import { PolicyEngine, ReservationBook, type Policy } from "./policy.ts";
 import { PaymentStore, IdempotencyConflict, deriveIdemKey, reconcileStore } from "./payment-store.ts";
@@ -329,8 +329,14 @@ export async function spentTodayAll(v: StellarVault): Promise<{ total: number; b
  * failure gives the budget back immediately.
  */
 export function keepReservation(res: { ok: boolean; tx?: unknown; handle?: string; statusUrl?: string }): boolean {
-  if (res.ok && res.tx) return true;
-  return !res.ok && !!(res.handle || res.statusUrl);
+  // Round-6 (auditor P0-2): a SUCCESS without a tx proves nothing the ledger
+  // hasn't disproved — the durable side records it UNKNOWN and holds; the
+  // in-memory book must agree or the two books disagree exactly when it
+  // matters (the purchase path checks the book). Only a hard failure
+  // (!ok, no handle — nothing pending anywhere) hands the budget straight
+  // back. The ledger confirms settlements; nothing on this surface forgives them.
+  if (res.ok) return true;
+  return !!(res.handle || res.statusUrl);
 }
 
 async function recentPayments(v: StellarVault, limit: number) {
@@ -410,9 +416,13 @@ export function buildServer(cfg: Cfg): McpServer {
     catch (e) { console.error(`paydlux mcp: PAYDLUX_STATE_DB=${storePath} refused to open — ${(e as Error).message}`); process.exit(1); }
     let reseeded = 0;
     for (const p of store.recoverOpen()) {
-      const id = book.tryReserve(p.account, p.amount, Number.MAX_SAFE_INTEGER); // already-authorized holds, not new spend
-      if (id !== null) { if (p.handle) book.park(id, p.handle); reseeded++; }
+      // Round-6: recovery transcribes the dead process's ledger of holds —
+      // with THEIR deadlines. Parked holds carry no expiry (Infinity, the
+      // human's clock); held and decided rows keep the time still left.
+      const exp = p.state === "parked" || p.expiresAt === null || p.expiresAt === undefined ? Infinity : p.expiresAt;
+      book.reseed(p.account, p.amount, exp, p.handle ?? undefined);
       if (p.handle) rememberStatus(p.handle, p.statusUrl);
+      reseeded++;
     }
     if (reseeded) console.error(`paydlux mcp: recovered ${reseeded} open payment(s) from ${storePath}; their budget stays held until decided.`);
     // P0.3/P1.3: ask the LEDGER about every submitted/unknown payment at boot
@@ -822,23 +832,37 @@ export function buildServer(cfg: Cfg): McpServer {
       const rec = wait_seconds ? await agent.waitForApproval({ statusUrl: status_url } as any, handle)
         : await f(status_url).then((r) => (r.ok ? r.json() : Promise.resolve(null))).catch(() => null);
       if (!rec) return text({ ok: true, status: "pending", handle, note: "no decision yet — check again in a few seconds" });
-      // A definitive record means a decision (approval or denial): the parked
-      // reservation gets a TTL from NOW (1.1) — the ledger takes over counting
-      // an approved payment within the grace window; a denial's budget returns
-      // shortly, never instantly, because settlement can trail the report.
+      // Round-6 (auditor P0-1, verified against our own desk): the shape of a
+      // status BODY decides everything. A routine `wait_seconds:0` poll of a
+      // pending payment used to fall into the denial branch (no hash ⇒
+      // DENIED): the grace clock started, the durable row closed, and the
+      // approval that arrived minutes later could no longer settle — the
+      // budget released while the human's YES still stood. The desk's
+      // "approved"-without-hash record had the same disease from the other
+      // side. ONE classifier, four verdicts, fail-closed to "waiting".
+      const verdict = classifyStatusRecord(rec);
+      const claimed = (rec as any)?.tx ?? (rec as any)?.tx_hash ?? (rec as any)?.transaction;
+      if (verdict === "waiting")
+        return text({ ok: true, status: "pending", handle, note: "no decision yet — check again in a few seconds" });
+      // A recognised decision (denial, approved, or a claimed hash): the
+      // parked reservation gets a TTL from NOW — the ledger takes over
+      // counting an approval within the grace window; a denial's budget
+      // returns shortly, never instantly, because settlement can trail the report.
       if (handle) book.decide(handle);
-      // Durable mirror: the same decision closes the store row. Approved
+      // Durable mirror: only recognised outcomes touch the store row. Approved
       // lands in SUBMITTED carrying the seller's claimed hash — CONFIRMED is
       // the LEDGER's answer (reconcileStore: successful tx, payment from us,
-      // this amount, this asset), never the seller's. Anything reported as
-      // definitive without money is DENIED. Grace on both, because settlement
-      // can trail the seller's report either way.
+      // this amount, this asset), never the seller's. A denial's row closes
+      // with a grace TTL. "Approved" with no hash yet is a decision YES and
+      // money NOT-YET: the row stays AWAITING_APPROVAL, its park holds on —
+      // polling outlives the human's tap; only the ledger closes it.
       if (store && handle) {
-        const claimed = (rec as any)?.tx ?? (rec as any)?.tx_hash ?? (rec as any)?.transaction;
         if (claimed) {
           store.decide(handle, 600_000, "SUBMITTED", String(claimed));
           void reconcileStore(store, cfg.network as "public" | "testnet").catch(() => { /* hourly retry holds */ });
-        } else store.decide(handle, 300_000, "DENIED");
+        } else if (verdict === "denial") {
+          store.decide(handle, 300_000, "DENIED");
+        }
       }
       return text({ ok: true, decision: rec });
     });

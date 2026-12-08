@@ -207,12 +207,23 @@ export class PaymentStore {
    * in-memory book under-counted and the budget re-admitted the money. The
    * restart must see what the dead process still owed — full stop.
    */
-  recoverOpen(): { paymentId: string; reservationId: number; handle: string | null; statusUrl: string | null; account: string; amount: number }[] {
+  recoverOpen(): { paymentId: string; reservationId: number; handle: string | null; statusUrl: string | null; account: string; amount: number; state: "held" | "parked" | "decided"; expiresAt: number | null }[] {
+    // Round-6 (auditor P0-3), the WHOLE truth: every reservation the store
+    // still counts is one the restart must count too — held, parked, and
+    // DECIDED inside its grace (approved awaiting the ledger; denied awaiting
+    // the grace's end). heldTotalFor() counts all three, so a recovery that
+    // filters any of them lets the in-memory book under-count exactly the
+    // window where double-spend is possible. Note the decided rows carry NO
+    // payment-state filter: a DENIED payment's grace exists whether or not
+    // its payment row is terminal. The reservation state is the source of truth.
     return this.db.prepare(
-      `SELECT p.id paymentId, r.id reservationId, p.handle handle, p.status_url statusUrl, r.account account, r.amount amount
+      `SELECT p.id paymentId, r.id reservationId, p.handle handle, p.status_url statusUrl, r.account account, r.amount amount,
+              r.state state, r.expires_at expiresAt
        FROM payments p JOIN reservations r ON r.payment_id=p.id
-       WHERE r.state IN ('held','parked') AND p.state IN ${OPEN_SQL}`).all(...OPEN_STATES) as unknown as
-       { paymentId: string; reservationId: number; handle: string | null; statusUrl: string | null; account: string; amount: number }[];
+       WHERE r.state IN ('held','parked')
+          OR (r.state = 'decided' AND r.expires_at > ?)
+       ORDER BY r.created_at`).all(Date.now()) as unknown as
+      { paymentId: string; reservationId: number; handle: string | null; statusUrl: string | null; account: string; amount: number; state: "held" | "parked" | "decided"; expiresAt: number | null }[];
   }
   findByIdem(key: string): PaymentRow | undefined { return this.db.prepare("SELECT * FROM payments WHERE idem_key=?").get(key) as any; }
   get(id: string): PaymentRow | undefined { return this.db.prepare("SELECT * FROM payments WHERE id=?").get(id) as any; }
@@ -254,7 +265,10 @@ export async function reconcileStore(
       // Without the money's identity there is nothing to match against;
       // hold (never confirm) rather than trust a bare hash.
       const body = await r.json().catch(() => null) as any;
-      if (!body || body.successful === false) continue;
+      // Round-6 P1 (auditor): explicit success, fail-closed. A missing or
+      // malformed `successful` field is NOT "not-failed" — same rule
+      // submit-verdict.ts already applies: only the ledger SAYING true is a yes.
+      if (!body || body.successful !== true) continue;
       if (p.account === null || p.amount === null || p.asset === null) continue;
       const ops = await fetchFn(`${base}/transactions/${p.tx_hash}/operations?limit=200`);
       if (!ops.ok) continue; // cannot see the money's identity: hold, never guess

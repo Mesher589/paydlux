@@ -84,6 +84,33 @@ export type PayResponse<T = string> = {
   requirements?: any;
 };
 
+/**
+ * The ONE status vocabulary interpretation (round-6, auditor P0-1): a status
+ * record means exactly one of four things, and only recognised terminal
+ * outcomes may move money or start a grace period.
+ *  - "settled":     a tx hash is claimed — a CLAIM: the ledger confirms it,
+ *                 nothing else does;
+ *  - "denial":      a recognised terminal NO — grace period starts;
+ *  - "affirmative": a recognised terminal YES with no hash yet — decision
+ *                 yes, money not yet: keep holding, ledger decides;
+ *  - "waiting":     pending, awaiting_phone, or ANY unrecognisable body —
+ *                 changes NOTHING. Recording an unknown body as a denial is
+ *                 how a routine poll kills a payment a human will approve.
+ */
+export const SETTLE_CLAIM_KEYS = ["tx", "tx_hash", "transaction"] as const;
+export const DENIAL_STATUS = new Set(["denied", "failed", "expired", "cancelled", "canceled", "rejected", "refused"]);
+export const AFFIRMATIVE_STATUS = new Set(["approved", "settled", "paid", "completed", "complete", "confirmed"]);
+export type PollVerdict = "settled" | "denial" | "affirmative" | "waiting";
+
+export function classifyStatusRecord(rec: unknown): PollVerdict {
+  const r = rec as any;
+  if (r && SETTLE_CLAIM_KEYS.some((k) => r[k])) return "settled";
+  const st = String(r?.status ?? "").toLowerCase();
+  if (DENIAL_STATUS.has(st)) return "denial";
+  if (AFFIRMATIVE_STATUS.has(st)) return "affirmative";
+  return "waiting"; // unknown shape: hold, never decide (fail-closed)
+}
+
 export class PaydluxAgent {
   private static seen = new Set<string>(); // hosts nudged this process
   private key: Keypair;
@@ -320,7 +347,7 @@ export class PaydluxAgent {
       }
       const rec: any = await r.json().catch(() => null);
       const found = Array.isArray(rec) ? rec.find((x) => x.id === want) : rec;
-      if (found && found.status !== "pending" && found.status !== "awaiting_phone") return found;
+      if (found && classifyStatusRecord(found) !== "waiting") return found;
       await new Promise((res2) => setTimeout(res2, this.cfg.pollMs));
     }
     return null;

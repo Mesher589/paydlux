@@ -494,4 +494,17 @@ export class ReservationBook {
       if (r.handle === handle && r.exp === Infinity) { r.exp = now + this.ttlMs; r.handle = undefined; return true; }
     return false;
   }
+
+  /**
+   * Round-6 (auditor P0-3): restart seeding that PRESERVES deadlines.
+   * tryReserve()+park() re-dates every recovered hold — a decided reservation
+   * five minutes from grace gets a fresh ten on restart, a parked one a
+   * fresh life. Recovery is a transcription, not a pardon: the dead process's
+   * clock keeps running in the living one. `expAt: Infinity` for parked.
+   */
+  reseed(account: string, amount: number, expAt: number, handle?: string): void {
+    if (!Number.isFinite(expAt) && expAt !== Infinity) return;
+    if (Number.isFinite(expAt) && expAt <= Date.now()) return; // grace already over: the ledger/db decides, not a ghost hold
+    this.held.set(`r${++this.seq}`, { key: ReservationBook.dayKey(account), amount, exp: expAt, handle });
+  }
 }

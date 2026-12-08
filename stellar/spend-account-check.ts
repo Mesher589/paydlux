@@ -17,6 +17,7 @@
 // Run:  npx tsx stellar/spend-account-check.ts
 import { Asset, Keypair } from "@stellar/stellar-sdk";
 import { spentTodayFor, keepReservation } from "./mcp.ts";
+import { classifyStatusRecord } from "./agent.ts";
 import { readFileSync } from "node:fs";
 import { PolicyEngine, ReservationBook } from "./policy.ts";
 
@@ -172,11 +173,41 @@ const main = async () => {
   //     reservation, or two parked buys ride the same room and a double
   //     approval doubles the spend. Only a hard failure releases immediately.
   {
+    // Round-6 (auditor P0-3): restart seeds are transcripts, not pardons.
+    const rb = new ReservationBook(60_000);
+    rb.reseed(VAULT, 2, Date.now() + 10_000);          // decided: 10 s of grace left, keep it
+    rb.reseed(VAULT, 3, Infinity, "h-re");             // parked: the human's clock
+    ok("reseed keeps the DEAD process's deadlines, not a fresh TTL", rb.reserved(VAULT) === 5, String(rb.reserved(VAULT)));
+    rb.reseed(VAULT, 4, Date.now() - 1);               // grace already over
+    ok("an expired grace is never resurrected on restart", rb.reserved(VAULT) === 5, String(rb.reserved(VAULT)));
+    // The invariant that protects the budget: reseed puts a parked handle in
+    // EXACTLY the state a decision needs (handle bound, expiry = Infinity —
+    // the shape decide() matches on). What happens after a decision is
+    // decide()'s own tested doctrine: a fresh grace TTL, never instant free.
+    rb.reseed(VAULT, 3, Infinity, "h-re");
+    ok("reseed reproduces the parked shape decide() matches",
+      rb.reserved(VAULT) === 8 && rb.decide("h-re") === true && rb.reserved(VAULT) === 8); // grace restarted, nothing freed early
+
     ok("settled payment keeps the reservation", keepReservation({ ok: true, tx: "abc" }) === true);
     ok("parked approval (handle) keeps the reservation", keepReservation({ ok: false, handle: "h1" }) === true);
     ok("parked approval (statusUrl only) keeps the reservation", keepReservation({ ok: false, statusUrl: "https://seller.example/s/h1" }) === true);
     ok("hard failure releases the reservation", keepReservation({ ok: false }) === false);
-    ok("ok without tx releases", keepReservation({ ok: true }) === false);
+    // Round-6 (auditor P0-2): a success WITHOUT a tx was releasing the
+    // in-memory hold while the durable store held it UNKNOWN — two books,
+    // two answers, and the purchase path consults the wrong one. Both books
+    // must hold until the ledger settles it.
+    ok("success without a tx KEEPS the reservation — the ledger decides, not the seller", keepReservation({ ok: true }) === true);
+
+    // Round-6 (auditor P0-1): the ONE status-record vocabulary. A routine
+    // poll's pending body must be indistinguishable from silence: no verdict.
+    ok("pending stays waiting", classifyStatusRecord({ status: "pending" }) === "waiting");
+    ok("awaiting_phone stays waiting", classifyStatusRecord({ status: "awaiting_phone" }) === "waiting");
+    ok("an unrecognisable body stays waiting (fail-closed)", classifyStatusRecord({ data: "???" }) === "waiting");
+    ok("denied is a denial", classifyStatusRecord({ status: "denied" }) === "denial");
+    ok("expired is a denial", classifyStatusRecord({ status: "expired" }) === "denial");
+    ok("approved-without-hash is affirmative, never a denial", classifyStatusRecord({ status: "approved" }) === "affirmative");
+    ok("a claimed hash outranks every word", classifyStatusRecord({ status: "pending", tx: "abc" }) === "settled");
+    ok("status casing never lies", classifyStatusRecord({ status: "DeNiEd" }) === "denial");
     // The scenario the auditor described, end to end on the book: room 5, two
     // parked 3.0 buys — the second must not get in while the first is pending.
     const book = new ReservationBook();
