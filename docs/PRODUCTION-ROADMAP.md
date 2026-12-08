@@ -243,15 +243,50 @@ each case is a refusal to boot, proven by spawn-level tests, and an agent
 compromise sees only the agent key, only 0600 files, and only a vault it
 cannot re-shape.
 
-### P0.6 Independent transaction verification
+### P0.6 Independent transaction verification — COMPLETE 2026-12-08
 
-- [ ] Define the exact allowed Stellar operation set for each payment type.
-- [ ] Verify transaction source, network, sequence, time bounds, memo, asset/issuer, amount, destination, claimants and predicates.
-- [ ] Ensure the approver device decodes the exact bytes that are signed.
-- [ ] Reject extra or unknown operations.
-- [ ] Bind approval to the exact transaction hash and payment ID.
+- [x] Define the exact allowed Stellar operation set for each payment type.
+- [x] Verify transaction source, network, sequence, time bounds, memo, asset/issuer, amount, destination, claimants and predicates.
+- [x] Ensure the approver device decodes the exact bytes that are signed.
+- [x] Reject extra or unknown operations.
+- [x] Bind approval to the exact transaction hash and payment ID.
 
-**Acceptance:** Changing any security-relevant transaction field after display invalidates approval/signing.
+**Acceptance:** Changing any security-relevant transaction field after display invalidates approval/signing. — proven per case: `op-set-check` (15 checks), `phone-check` (re-spliced XDR, tampered QR, rival-amount signature), `submit-verdict-check` (forged binding), `portal-check` (live desk refuses wrong-kind signatures), `payment-store-check` (ledger money set).
+
+**How each box is actually held.** One module, `stellar/op-set.ts`, states the
+sets once: payment approvals allow exactly `[payment]`, escrow releases exactly
+`[claimClaimableBalance]`, and the ledger side recognises `[payment,
+path_payment_strict_receive]` as our money — clawback (the issuer seizing, not
+us paying) and strict-send (the payee's received amount is unknown) left the
+recognised set, and `payment-store-check` pins both refusals against fabricated
+ops AND against a real forever-testnet clawback transaction. Before this, the
+rule was stated three times with drift: the desk peeked only `operations[0]`
+(a second operation hid behind a valid first one), the display checked only
+the operation COUNT (one wrong-kind op rendered a plausible line and got
+signed), and `submitApproved` — the last gate before the ledger — checked
+kinds not at all. Now `verifyOpSet` runs at the phone display, at both desk
+verifiers, and inside `submitApproved` before any submit: a double-signed
+`accountMerge` of the vault carrying a self-consistent hash binding is refused
+there, balance untouched (`op-set-check` step 4, live testnet).
+Field-level verification (source, sequence, time bounds, memo, asset/issuer,
+amount, destination) is carried by identity, not re-reading: the signed
+transaction must hash to exactly the challenge the desk issued from the vault
+account it loaded, decoded under the challenge's own network passphrase — a
+changed field changes the hash, and every verifier refuses on hash. Claimants
+and predicates are out of the allowed sets' reach by construction: a payment or
+claim operation carries neither. The approver side decodes the XDR and renders
+ONLY what it derives from the bytes (PDX-08's fix, `describeChallenge`), with
+the supplied summary demoted to a cross-check that prints a loud drift warning;
+the QR payload carries the hash and refuses tampered bytes before display
+(`parseChallengeQr`, phone-check step 2). The approval↔payment-ID binding:
+`rec.challenge.hash` is stored per payment ID at issue, enforced on the
+signature, carried into `submitApproved` as the binding, into the store
+(`result_json`/`tx_hash` on the payment row), and the payment ID travels in
+the memo — the ledger-to-record correlation on the desk's own audit lines.
+**Known, stated limits:** the legacy non-split path (`approve()` with both
+seeds on one machine) has no challenge to bind to — it is dev mode, documented
+as such in DEPLOYMENT; a buyer-side row without a hash is held, never
+confirmed (P0.7). CI step: "one allowed operation set (P0.6)".
 
 ### P0.7 Settlement confirmation from the ledger — COMPLETE 2026-12-07
 

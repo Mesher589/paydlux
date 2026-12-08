@@ -27,6 +27,7 @@ import {
   type ApprovalChallenge,
 } from "./phone.ts";
 import { claimEscrow, prepareEscrowRelease } from "./escrow.ts";
+import { verifyOpSet } from "./op-set.ts";
 
 /**
  * The approver app is plain static files under phone-app/. Read on each request
@@ -120,9 +121,13 @@ function verifyAgainstChallenge(signedXdr: string, rec: DeskRecord): string | nu
   if (signed.signatures.length < 2) {
     return `only ${signed.signatures.length} signature(s); the vault needs 2`;
   }
-  // 3. belt and braces: the payment still says what the record says.
+  // 3. P0.6 shared rule: the transaction must BE a single payment operation —
+  //    the whole set stated, not a peek at operations[0], so a second hidden
+  //    operation cannot ride a valid first one.
+  const opSet = verifyOpSet(signed, "payment");
+  if (opSet) return opSet;
+  // 4. belt and braces: the payment still says what the record says.
   const op = signed.operations?.[0];
-  if (!op || op.type !== "payment") return "the transaction is not a payment";
   if (op.destination !== rec.challenge!.summary.payee) return "payee does not match the approval";
   const want = rec.challenge!.summary.amount;
   if (op.amount !== want && Number(op.amount) !== Number(want)) {
@@ -157,8 +162,10 @@ function verifyEscrowAgainstChallenge(signedXdr: string, rec: DeskRecord): strin
   if (signed.signatures.length < 2) {
     return `only ${signed.signatures.length} signature(s); the vault needs 2`;
   }
+  // P0.6 shared rule, whole set stated: one claimClaimableBalance, nothing else.
+  const opSet = verifyOpSet(signed, "escrow-release");
+  if (opSet) return opSet;
   const op = signed.operations?.[0];
-  if (!op || op.type !== "claimClaimableBalance") return "the transaction is not an escrow claim";
   if (op.balanceId !== rec.escrowId) {
     return `the claim targets ${String(op.balanceId).slice(0, 12)}…, not the escrow ${String(rec.escrowId).slice(0, 12)}… this approval is for`;
   }

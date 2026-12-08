@@ -5,6 +5,7 @@
  * removed. Run: npx tsx stellar/payment-store-check.ts
  */
 import { PaymentStore, IdempotencyConflict, deriveIdemKey, reconcileStore, OPEN_STATES } from "./payment-store.ts";
+import { RECONCOGNISED_PAYMENT_OPS } from "./op-set.ts"; // the SAME money list reconcileStore uses
 import { mkdtempSync, writeFileSync, chmodSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -166,24 +167,44 @@ const begin = (s: PaymentStore, key: string, amount: number, seed?: string) =>
   await reconcileStore(s2, "testnet", mk({ ops: [{ type: "payment", from: ACCT, amount: "1.0000000", asset_type: "native" }] }));
   ok("only our own successful payment confirms (and releases)",
     s2.findByIdem("rc-p")!.state === "CONFIRMED", s2.findByIdem("rc-p")!.state);
+  // P0.6: the ledger-side money set is ONE stated list (op-set.ts). Clawback
+  // (the issuer seizing, not us paying) and strict-send (what the payee
+  // RECEIVED there is unknown) left the set: right money-shape, wrong kind.
+  for (const kind of ["clawback", "path_payment_strict_send"]) {
+    const rjK = s2.beginBuy({ idemKey: "rc-" + kind, payloadSeed: "url:rc-" + kind, account: ACCT, amount: 1, asset: "XLM", url: "https://seller.example/rc-" + kind });
+    s2.transition((rjK as any).paymentId, "SUBMITTED", ["RECEIVED"], { tx_hash: Buffer.from(kind).toString("hex").padEnd(64, "0").slice(0, 64) });
+    await reconcileStore(s2, "testnet", mk({ ops: [{ type: kind, from: ACCT, amount: "1.0000000", asset_type: "native", num: "1.0000000" }] }));
+    ok(`${kind} of the right money does NOT confirm — it is not the payment an approval certifies`,
+      s2.findByIdem("rc-" + kind)!.state === "SUBMITTED" && s2.heldTotalFor(ACCT) >= 1);
+  }
   // a real, immutable testnet transaction (the P0.3 clawback capture's tx),
   // row built from its REAL operations fetched live — the fixture cannot lie.
+  // P0.6 inverted this fixture: it was built to show a clawback CONFIRMS; the
+  // money-set doctrine now says a clawback is the issuer seizing, not us
+  // paying, so the same real ledger data must hold the row, forever.
   const clawTx = "f36603a4337ff92ff54f8ba828bba838351fcb21b8b52d008b90dc192fe85e7d";
   const opsRes = await fetch(`https://horizon-testnet.stellar.org/transactions/${clawTx}/operations?limit=200`);
   const ops = ((await opsRes.json()) as any)?._embedded?.records ?? [];
-  const payOp = ops.find((o: any) => ["payment", "clawback", "path_payment_strict_receive", "path_payment_strict_send"].includes(o.type));
-  ok("the forever-testnet fixture tx still carries a money op", !!payOp, JSON.stringify(ops.map((o: any) => o.type)));
-  if (payOp) {
-    const acct = payOp.from ?? payOp.source_account;
-    const asset = payOp.asset_type === "native" ? "XLM" : `${payOp.asset_code}:${payOp.asset_issuer}`;
-    const rj2 = s2.beginBuy({ idemKey: "rc-2", payloadSeed: "url:rc-2", account: acct, amount: Number(payOp.amount ?? payOp.num), asset, url: "https://seller.example/rc-2" });
+  const moneyOp = ops.find((o: any) => ["payment", "clawback", "path_payment_strict_receive", "path_payment_strict_send"].includes(o.type));
+  ok("the forever-testnet fixture tx still carries a money-shaped op", !!moneyOp, JSON.stringify(ops.map((o: any) => o.type)));
+  if (moneyOp) {
+    const acct = moneyOp.from ?? moneyOp.source_account;
+    const asset = moneyOp.asset_type === "native" ? "XLM" : `${moneyOp.asset_code}:${moneyOp.asset_issuer}`;
+    const rj2 = s2.beginBuy({ idemKey: "rc-2", payloadSeed: "url:rc-2", account: acct, amount: Number(moneyOp.amount ?? moneyOp.num), asset, url: "https://seller.example/rc-2" });
     s2.transition((rj2 as any).paymentId, "UNKNOWN", ["RECEIVED"], { tx_hash: clawTx });
     const settled = await reconcileStore(s2, "testnet"); // REAL fetch: that tx exists forever on testnet
-    ok("ledger proof (real testnet tx, real ops) resolves UNKNOWN to CONFIRMED and releases the hold",
-      settled.includes((rj2 as any).paymentId) && s2.findByIdem("rc-2")!.state === "CONFIRMED" && s2.heldTotalFor(acct) === 0,
-      `settled=${settled.length} state=${s2.findByIdem("rc-2")?.state} held=${s2.heldTotalFor(acct)}`);
+    const confirmed = s2.findByIdem("rc-2")!.state === "CONFIRMED";
+    if (RECONCOGNISED_PAYMENT_OPS.includes(moneyOp.type)) {
+      ok("ledger proof (real testnet tx, real ops) resolves UNKNOWN to CONFIRMED and releases the hold",
+        settled.includes((rj2 as any).paymentId) && confirmed && s2.heldTotalFor(acct) === 0,
+        `settled=${settled.length} state=${s2.findByIdem("rc-2")?.state} held=${s2.heldTotalFor(acct)}`);
+    } else {
+      ok(`a real testnet tx whose only money op is '${moneyOp.type}' holds, never confirms (P0.6 money set)`,
+        !confirmed && s2.heldTotalFor(acct) === Number(moneyOp.amount ?? moneyOp.num),
+        `state=${s2.findByIdem("rc-2")?.state} held=${s2.heldTotalFor(acct)}`);
+    }
     // and the SAME tx must NOT confirm a different payment of different money
-    const rj3 = s2.beginBuy({ idemKey: "rc-3", payloadSeed: "url:rc-3", account: acct, amount: Number(payOp.amount ?? payOp.num) + 100, asset, url: "https://seller.example/rc-3" });
+    const rj3 = s2.beginBuy({ idemKey: "rc-3", payloadSeed: "url:rc-3", account: acct, amount: Number(moneyOp.amount ?? moneyOp.num) + 100, asset, url: "https://seller.example/rc-3" });
     s2.transition((rj3 as any).paymentId, "SUBMITTED", ["RECEIVED"], { tx_hash: clawTx });
     const settled3 = await reconcileStore(s2, "testnet");
     ok("the same real tx does not confirm an amount it does not contain",

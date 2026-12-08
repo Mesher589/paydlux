@@ -23,6 +23,7 @@ import {
 import type { Network } from "./vault.ts";
 import { passphrase, StellarTxError, txResultName } from "./vault.ts";
 import { submitApprovedVerdict } from "./submit-verdict.ts";
+import { verifyOpSet } from "./op-set.ts";
 
 /** What the seller sends to the phone. Unsigned on purpose. */
 export type ApprovalChallenge = {
@@ -147,6 +148,11 @@ export function describeChallenge(challenge: ApprovalChallenge) {
     // would be invisible in a one-line render and live inside the signed hash.
     throw new Error(`refusing to display: transaction carries ${tx.operations.length} operations, expected exactly one`);
   }
+  // P0.6: the single operation must also BE the payment kind the display
+  // renders — one operation of the wrong kind (a claim, a merge) would still
+  // print a plausible line and get signed.
+  const opKind = verifyOpSet(tx, "payment");
+  if (opKind) throw new Error(`refusing to display: ${opKind}`);
   const op = tx.operations[0] as any;
   const asset = op.asset;
   const isNative = asset?.getAssetType?.() === "native";
@@ -220,6 +226,15 @@ export async function submitApproved(
   if (proof.binding && proof.binding !== approvedHash) {
     throw new StellarTxError("approval hash mismatch", new Error(
       `the returned bytes hash to ${approvedHash}, not the ${proof.binding} a human approved — these are NOT the approved transaction`));
+  }
+  // P0.6: the hash binds these bytes to the approval; the operation set says
+  // whether those bytes are the KIND of payment the approval was for. A
+  // self-consistent bundle (matching binding) whose operation is a merge or a
+  // claim of someone else's balance is still refused here, before submit.
+  const wrongKind = verifyOpSet(tx, proof.kind === "applied" ? "escrow-release" : "payment");
+  if (wrongKind) {
+    throw new StellarTxError("operation set violation", new Error(
+      `refusing to submit: ${wrongKind} — the bytes bound to this approval are not the payment kind it certifies`));
   }
   const outcome = await submitApprovedVerdict(signedXdr, network, horizon, proof);
   if (!outcome.ok && outcome.settled) {

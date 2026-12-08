@@ -77,6 +77,15 @@ first, 90 days or fix-merge, whichever earlier. Public credit welcome.
 
 ## Response log (maintained by the maintainers)
 
+- 2026-12-08 — The last open P0 (P0.6, byte/kind binding) closed: one shared
+  allowed-operation-set module (`stellar/op-set.ts`) now enforced at the phone
+  display, both desk verifiers, and `submitApproved` pre-submit; the ledger
+  money rule reads the same stated list (clawback and strict-send removed from
+  what can confirm). New suite `stellar/op-set-check.ts` (15 checks, incl. a
+  live double-signed `accountMerge` drain refused with balance untouched, and
+  a zero-amount payment forged past the SDK's constructor). Independent
+  re-test requested, as always.
+
 - 2026-12-07 — A second review pass on `0.1.33` (static, source inspection)
   reported two P0s and two P1s on the BUY side: incomplete recovery of
   non-parked reservations; seller-reported tx hashes treated as confirmation;

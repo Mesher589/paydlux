@@ -43,6 +43,8 @@ jobs:
         run: npx tsx stellar/escrow-gateway-check.ts
       - name: payment store durability + idempotency (P0.1)
         run: npx tsx stellar/payment-store-check.ts
+      - name: one allowed operation set — every verifier, pre-submit refusals (P0.6)
+        run: npx tsx stellar/op-set-check.ts
       - name: vault-shape auditor — the boot gate's rules (P0.5)
         run: npx tsx stellar/vault-shape-check.ts
       - name: 'key-file law: 0600, O_NOFOLLOW, atomic writes (P0.5)'

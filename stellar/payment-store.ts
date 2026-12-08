@@ -25,6 +25,7 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync, statSync, chmodSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
+import { RECONCOGNISED_PAYMENT_OPS } from "./op-set.ts";
 
 export type PayState =
   | "RECEIVED" | "VALIDATED" | "RESERVED" | "AWAITING_APPROVAL" | "READY_TO_SUBMIT"
@@ -251,8 +252,12 @@ export async function reconcileStore(
       const records = ((await ops.json().catch(() => null)) as any)?._embedded?.records ?? [];
       const code = String(p.asset).split(":")[0];
       const issuer = String(p.asset).split(":")[1];
+      // P0.6: the ledger-side recognises the SAME money rule as every other
+      // verifier, from ONE stated list (op-set.ts). Clawback (the issuer
+      // seizing, not us paying) and strict-send (the payee's received amount
+      // is unknown) left the set: neither is the payment an approval certifies.
       const matches = records.some((o: any) =>
-        (o.type === "payment" || o.type === "clawback" || o.type === "path_payment_strict_receive" || o.type === "path_payment_strict_send") &&
+        RECONCOGNISED_PAYMENT_OPS.includes(o.type) &&
         (o.from ?? o.source_account) === p.account &&
         Math.abs(Number(o.amount ?? o.num ?? NaN) - Number(p.amount)) < 1e-7 &&
         (code === "XLM" && o.asset_type === "native" ||
