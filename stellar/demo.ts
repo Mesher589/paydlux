@@ -15,8 +15,30 @@ import { PaydluxAgent } from "./agent.ts";
 import { PolicyEngine } from "./policy.ts";
 import { ApprovalDesk, newPortalKey } from "./desk.ts";
 
-const GATEWAY_PORT = Number(process.env.PAYDLUX_DEMO_PORT ?? 4021);   // set if a live `paydlux sell` already owns 4021
-const DESK_PORT = Number(process.env.PAYDLUX_DEMO_DESK_PORT ?? 4022);
+import { createServer } from "node:net";
+
+// The suite must not collide with a live `paydlux sell`/`demo` already owning
+// 4021/4022: an explicit PAYDLUX_DEMO_PORT is honoured, otherwise the default
+// is used only while it is free, else an ephemeral free port takes its place.
+const portFree = (p: number) => new Promise<boolean>((res) => {
+  const s = createServer();
+  s.once("error", () => res(false));
+  s.once("listening", () => s.close(() => res(true)));
+  s.listen(p, "127.0.0.1");
+});
+const pickPort = async (env: string | undefined, preferred: number): Promise<number> => {
+  if (env) return Number(env);
+  if (await portFree(preferred)) return preferred;
+  return new Promise<number>((res) => {
+    const s = createServer();
+    s.once("error", () => res(preferred));
+    s.once("listening", () => {
+      const p = (s.address() as { port: number } | null)?.port ?? preferred;
+      s.close(() => res(p));
+    });
+    s.listen(0, "127.0.0.1");
+  });
+};
 const ok = (m: string) => console.log("  ✅", m);
 const bad = (m: string) => { console.error("  ❌", m); process.exit(1); };
 const step = (m: string) => console.log("\n—", m);
@@ -37,6 +59,9 @@ const main = async () => {
   console.log("  balance ", await vault.balance());
 
   step("2. seller starts a gateway that answers 402");
+  const GATEWAY_PORT = await pickPort(process.env.PAYDLUX_DEMO_PORT, 4021);
+  const DESK_PORT = await pickPort(process.env.PAYDLUX_DEMO_DESK_PORT, 4022);
+  const GUARDED_PORT = await pickPort(undefined, DESK_PORT + 2);
   const gw = new Gateway({
     vault, network: "testnet", payee: seller.publicKey(), deskPort: DESK_PORT,
     principal: principal.secret(), approver: approver.secret(),
@@ -160,10 +185,10 @@ const main = async () => {
   // configured, every route without it must be refused — including approve.
   const key = newPortalKey();
   const guarded = new ApprovalDesk({
-    vault, payee: seller.publicKey(), port: DESK_PORT + 2, portalKey: key,
+    vault, payee: seller.publicKey(), port: GUARDED_PORT, portalKey: key,
   });
-  await guarded.listen(DESK_PORT + 2);
-  const base = `http://127.0.0.1:${DESK_PORT + 2}`;
+  await guarded.listen(GUARDED_PORT);
+  const base = `http://127.0.0.1:${GUARDED_PORT}`;
   for (const u of ["/", "/list", `/approve/pay_0001`]) {
     const r = await fetch(base + u, { method: u.startsWith("/approve") ? "POST" : "GET" });
     if (r.status !== 403) bad(`unguarded ${u} answered ${r.status}, wanted 403`);
