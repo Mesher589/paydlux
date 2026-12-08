@@ -16,6 +16,47 @@ back.
 3. Start; confirm the boot output shows `vault <addr> verified on-chain` and
    the recovered-parked count you expect.
 
+## @paydlux/agent 0.1.37 — your wallet signs for its domain (2026-12-08)
+
+Merchant identity, the owner-chosen shape: **domain-bound, no KYC, no
+directory** (`docs/MERCHANT-ID.md` is the protocol and the merchant how-to).
+A merchant publishes `https://domain/.well-known/paydlux.json` signed by the
+very Stellar account payments arrive at, over exactly
+`paydlux-binding-v1|<network>|<account>|<domain>`. Anyone can re-verify with
+a signature check and their own HTTPS fetch — no paydlux service in the
+trust path, no personal data anywhere, deleting the file revokes the claim.
+
+- `paydlux merchant bind --domain D --keyfile F [--mainnet]` prints the
+  binding file (seed read only from a 0600 key file — never argv);
+  `paydlux merchant verify --domain D [--account G…]` checks any claim,
+  including your own.
+- The desk rules page verifies **once at map time** and shows the truth it
+  found: `shop.example ✓ domain-verified` (never "trusted"; tooltip: domain
+  control, not an endorsement), or `domain not verified`, with four honest
+  failure states for the operator — verified-for-a-different-wallet,
+  no-claim, broken-file, refused-fetch. A badge travels with the wallet map
+  entry and dies with it.
+- `policy.merchantBindings` (account→domain) is display metadata guarded by
+  the same sanitizer law as `payeeCategory` — garbage pushes cannot wipe it,
+  clearing needs an explicit `{}`. **Spend decisions never read it.** The
+  ledger still answers every money question alone.
+- Verification fetches ride the SSRF guard: https floor, DNS pinned,
+  private/metadata targets refused before any packet leaves, 256 KB cap, no
+  redirect chasing. v1 is ASCII-domains on purpose — homoglyph display is a
+  named limit, not an accident.
+- Known v1 edges stated plainly: a binding is live while the file is (the
+  desk records "verified when mapped"), and the phone approval screen still
+  shows the bare address until a label can travel inside the signed bytes
+  the human actually signs over.
+- New suite `merchant-id-check` (34) in CI: binding round trip, replayed
+  bindings (other domain, other network), tampering after signing, swapped
+  signatures, pin spoof, oversized body, metadata-address refusal,
+  canonicalisation, and the policy-engine guards.
+
+Rollback: 0.1.36 reads the state DB unchanged (`merchantBindings` is one
+additive policy key; older versions ignore unknown keys). No migration, no
+ledger effects — nothing in this release can move money.
+
 ## @paydlux/agent 0.1.36 — a poll never decides; only the ledger does (2026-12-08)
 
 A third external review (on 0.1.35) found three real payment-lifecycle
