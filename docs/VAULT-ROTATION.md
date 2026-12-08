@@ -48,7 +48,17 @@ revocation alarm: someone added a key. Do not just edit the config to
 accept it — evict it (this section) and audit who could sign at the time
 (thresholds say: at least two keys, including one human).
 
-## Recover with the master key (both human seeds lost)
+## Recover with the master key (read the conditions first — this section
+describes a vault you prepared, not the default one)
+
+**Three conditions, all required:** (1) your setup actually handed you the
+master seed — `paydlux setup` as of 0.1.37 does **not**; it discards it
+(`docs/KEY-RESPONSIBILITY.md` says so plainly; the handoff is on the
+roadmap). (2) You ran the in-health insurance step below while at least two
+named signers still signed — a weight-0 master cannot lift itself, ever.
+(3) At least two named keys still co-sign the raise (master + one surviving
+human key, or master + the agent key). Zero human keys and no prepared
+master: the vault is unreachable by design.
 
 Only path that works when fewer than two named signers survive: the master
 seed. On the canonical vault its weight is 0, so it cannot sign alone —

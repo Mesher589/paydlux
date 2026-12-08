@@ -25,6 +25,31 @@ that machine's local disk.
 - **Permissions:** the state DB is 0600 like every key file (the store itself
   enforces this). The vault/agent config must be 0600 (enforced at load).
 
+## Two-device split (make "your second signature" actually separate)
+
+The default `paydlux setup` + `paydlux sell` shape holds BOTH human keys on
+one machine — the seller start banner warns you about exactly this. The
+vault still needs two signatures to move money, but "two devices" only
+becomes true when you complete these steps in order:
+
+1. On the seller machine: `paydlux approver` — it prints the approver seed
+   once, for transfer.
+2. On your phone/approver device: import that seed into the approver app.
+   It stores the key as **non-extractable** WebCrypto — the device keeps the
+   key object, the page cannot read it back.
+3. Back on the seller machine: `paydlux approver --forget` — deletes the
+   approver seed from the vault file for good. Verify: the key is gone from
+   the file; the seller banner no longer prints the both-keys warning.
+4. Start with `paydlux sell --split --tls` — the gateway process refuses to
+   load an approver even if the file somehow still had one.
+
+Honest footguns, stated out loud: **until step 3 you are not split** — and
+every backup made before step 3 still contains the approver seed, so either
+re-make backups after `--forget` or destroy the old copies. `--split` alone
+only governs the process; it does not scrub the file. If the seed leaked
+during the window (screen, cloud-synced folder), rotate the approver
+(`docs/VAULT-ROTATION.md`) instead of hoping.
+
 ## Emergency stop (P1.3)
 
 To freeze ALL new purchases now: `touch` the stop file.

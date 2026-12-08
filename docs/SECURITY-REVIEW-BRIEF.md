@@ -109,6 +109,55 @@ first, 90 days or fix-merge, whichever earlier. Public credit welcome.
   happy path — is adopted as standing test doctrine. Independent re-test of
   these fixes requested.
 
+- 2026-12-08 — Round 7 arrived as a **legal & key-control review** (shared
+  ChatGPT thread against a `0.1.35` snapshot). Same doctrine: every finding
+  verified against current code before anything changed. Verdict: technically
+  grounded; the re-audit half reproduced round-6 findings already fixed in
+  `0.1.36` (stale), the legal half is **accepted** and landed as doc-truth
+  fixes the same day:
+  - **Accepted (Critical): master-key discrepancy.** `setup` creates the
+    vault master, sets weight 0, and DISCARDS the seed — while customer docs
+    told customers to keep a cold master copy. Docs now state the truth
+    (KEY-RESPONSIBILITY master row + responsibility item 1 + scenario table;
+    VAULT-ROTATION recovery section now leads with its three real
+    conditions). Product fix queued for the next release: setup must print
+    the master seed once for cold storage, or stop talking about cold
+    recovery. Not accepted silently: this is the roadmap's "disclose
+    permanent loss" line made concrete.
+  - **Accepted (Critical): buyer escrow-funder key omitted.**
+    `PAYDLUX_BUYER_SECRET` is a full ordinary account key, cryptographically
+    unrestricted; it is now in the customer guide (KEY-RESPONSIBILITY →
+    "other credentials") with the dedicated-low-balance-account instruction
+    (which VAULT-ROTATION already mandated, PDX-11).
+  - **Accepted (Critical): split procedure undocumented; "approver seed
+    never travels to the seller's machine" was FALSE as written** — `setup`
+    writes `keys.approver` on the seller's machine. DEPLOYMENT.md gained the
+    exact `approver` → phone import → `approver --forget` → `sell --split`
+    sequence, including the backup footgun (backups made before `--forget`
+    still hold the seed). The claim itself is rewritten honestly: two KEYS
+    is the vault; two DEVICES is a setup you complete.
+  - **Accepted (High): agent-key description.** "cannot sign anything" was
+    wrong for mandate mode — under a ledger pre-authorized mandate the agent
+    signs that exact transaction. Docs now say what's true: a constrained,
+    delegated signing key that cannot originate or alter anything.
+  - **Noted, owner-side (High, not code):** Polish/EU regulatory perimeter
+    opinion before any managed/hosted execution; full terms + privacy
+    notice + risk disclosures before commercial launch (no legal entity
+    exists yet — same blocker as before); escrow stays described as a
+    ledger-enforced conditional payment, never neutral escrow service
+    (LIMITATIONS already says this; marketing copy must keep matching).
+  - **Answer to the review's closing question (owner decision, Option A is
+    binding):** Paydlux will not operate customer key-bearing
+    gateway/MCP processes and never holds `PAYDLUX_BUYER_SECRET`; those run
+    exclusively on customer infrastructure. The hosted checker only takes
+    payment for its own service. Any future managed product = separate
+    legal product, separate review, MiCA perimeter question first.
+  - Already-closed-by-0.1.36 note: the round's three P0s (pending-as-denied,
+    hashless-ok memory leak, decided-reservation recovery) and the
+    `successful === true` fail-closed are `0.1.36` behavior with regression
+    suites (`payment-store-check`, `mcp-check`); lockfile sync has been
+    release habit since `0.1.35`.
+
 - 2026-12-08 — The last open P0 (P0.6, byte/kind binding) closed: one shared
   allowed-operation-set module (`stellar/op-set.ts`) now enforced at the phone
   display, both desk verifiers, and `submitApproved` pre-submit; the ledger
