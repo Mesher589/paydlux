@@ -17,7 +17,9 @@ thing you bought provably arrives.
 **Homepage: [paydlux.com](https://paydlux.com)** — product, pricing and the
 live demo. Source: this repo. Docs and setup: below.
 
-**Not a programmer?** Start at [`docs/OPERATOR-TUTORIAL.md`](docs/OPERATOR-TUTORIAL.md)
+**Not a programmer?** Watch it first: **[paydlux.com/tour](https://paydlux.com/tour)**
+— a two-minute, real-screen video of the whole loop (testnet practice money).
+Then start at [`docs/OPERATOR-TUTORIAL.md`](docs/OPERATOR-TUTORIAL.md)
 — install → setup → sell → backups → disaster rehearsal → lost phone, every
 screen explained, in the order you actually do it. The rest of `docs/`
 goes deeper: `DEPLOYMENT.md` (operations), `KEY-RESPONSIBILITY.md` (who
