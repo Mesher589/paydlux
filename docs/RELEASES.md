@@ -16,6 +16,37 @@ back.
 3. Start; confirm the boot output shows `vault <addr> verified on-chain` and
    the recovered-parked count you expect.
 
+## @paydlux/agent 0.1.35 — the human approves bytes; the ledger answers for money (2026-12-08)
+
+Closes the last open P0 (P0.6) and ships the customer truth layer (P2).
+
+- **One allowed operation set.** A new shared module (`op-set.ts`) states
+  once what each approval is for: payment approvals carry exactly one
+  `payment` operation, escrow releases exactly one `claimClaimableBalance`.
+  It is enforced at the phone display, at the desk's verifiers, and inside
+  `submitApproved` **before** anything is submitted — a double-signed
+  `accountMerge` of your vault with a self-consistent hash binding now dies
+  there, with the balance untouched. Previously the three gates answered
+  that question three different ways.
+- **Ledger money rule tightened** (reconciliation): clawback (the issuer
+  seizing is not you paying) and `path_payment_strict_send` (what your payee
+  actually received there is unknown) can no longer confirm a payment.
+  If you ran books on such an op, the row now correctly HOLDS.
+- **`paydlux export [--verify]`** — your purchases on one page, CSV and JSON
+  (both 0600): every payment with our claim and the ledger's answer as
+  separate columns, explorer links, open holds listed. Read-only: run it
+  while a seller is live; it takes no locks and touches no keys.
+  `--verify` re-asks the ledger about every hash. The state book now records
+  which network it belongs to and refuses to verify against the other.
+- **Docs:** `KEY-RESPONSIBILITY.md` (the four keys, non-custodial in plain
+  words, the lost-key table), `LIMITATIONS.md` (what escrow proves and what
+  it cannot — nothing softened), `SUPPORT.md` (support, disputes, incident
+  ladder).
+- New CI-gated suites: `op-set-check` (15), `export-check` (19).
+- Rollback: older binaries read this version's state DB fine (the change is
+  an added meta row; recovery completeness just returns to the older,
+  weaker behavior). No behavior reverts anything from 0.1.34.
+
 ## @paydlux/agent 0.1.34 — settlement is the ledger's answer (2026-12-07)
 
 Second external review (on 0.1.33) closed. The buyer side now lives under the
