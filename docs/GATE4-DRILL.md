@@ -61,7 +61,11 @@ of a cleanly-stopped DB is a complete backup (proven by
       - the seller config (e.g. `paydlux-vault.json`)
       - the caps registry (e.g. `paydlux-vault.json.caps.json`)
 - [ ] Check the copies read back (open each from the backup location once).
-- [ ] Restart the seller. Expect the boot line `vault G… verified on-chain`.
+- [ ] Restart the seller. Boot line depends on shape: `--split`/mcp prints
+      `vault G… verified on-chain`; plain `paydlux sell` (holds both human
+      keys) prints the both-keys WARNING + the policy line instead. Either is
+      correct — the point is the process came back with the SAME price,
+      policy and desk key as before the stop.
 
 Evidence: folder names in both locations, file sizes, time spent.
 
@@ -81,9 +85,11 @@ any Mac you own (System Settings → Users), or a second machine.
       `paydlux-vault.json` mode must be 0600, see KEY-RESPONSIBILITY.md).
 - [ ] Start the seller pointing at the restored DB:
       `PAYDLUX_STATE_DB=<path-to-restored-file> paydlux sell --file paydlux-drill/paydlux-vault.json`
-- [ ] The boot output must show: `vault <address> verified on-chain`, a
-      recovered-parked count matching what was open when you stopped it, and
-      the desk URL. **Write the numbers down.**
+- [ ] The boot output must show: `vault <address> verified on-chain`
+      (split/mcp shape) OR the both-keys WARNING + policy line (plain sell
+      shape — see Exercise 1 note); a recovered-parked count matching what
+      was open when you stopped it, and the desk URL. **Write the numbers
+      down.**
 - [ ] Ask the ledger, not the file, for the truth — read-only:
       `paydlux export --db <restored-file> --out /tmp/drill --verify --force`
       Every row must carry OUR claim AND the ledger's answer; no row may say
@@ -139,7 +145,14 @@ backup location — reading it from backup is the exercise.
 
 ## Exercise 5 — the panic button (2 min, any time)
 
-- [ ] `touch <seller-config>.STOP`
+**Shape check first (drill finding 2026-12-08):** the STOP file gates the
+BUY side — `paydlux_buy` at the door and authorize at signing. A sell-only
+deployment (just `paydlux sell`) never reads it, so touching it there proves
+nothing. To exercise this you need a buyer leg: a funded throwaway buyer
+plus `paydlux mcp` (or an SDK `PaydluxAgent`) pointed at your seller with
+`PAYDLUX_STATE_DB` set. Run E5 only against that full shape.
+
+- [ ] `touch <buyer-config>.STOP` (the config the BUYER signs from)
 - [ ] Try a purchase → refused at the door. Try it again → still refused.
 - [ ] Remove the STOP file → buying resumes (testnet, one throwaway buy).
 
