@@ -290,7 +290,7 @@ const main = async () => {
       const req = http.request({ host: "127.0.0.1", port, path: init.path, method: init.method ?? "GET",
         headers: { host: HOST, "content-type": "application/json", ...(init.body ? { "content-length": Buffer.byteLength(init.body) } : {}) } }, (res) => {
         let raw = ""; res.on("data", (c) => (raw += c));
-        res.on("end", () => { let j: any = null; try { j = JSON.parse(raw); } catch {} resolve({ status: res.statusCode ?? 0, json: j }); });
+        res.on("end", () => { let j: any = null; try { j = JSON.parse(raw); } catch {} resolve({ status: res.statusCode ?? 0, json: j, headers: res.headers }); });
       });
       req.on("error", reject); if (init.body) req.write(init.body); req.end();
     });
@@ -305,6 +305,7 @@ const main = async () => {
     ok(peg1.status === 402 && Number(peg1.json.maxAmountRequired) === 10, "pegged door: $5 launch at 0.5 USD/XLM prices the order at 10 XLM");
     ok(String(peg1.json.price_now).includes("US$5 at 0.5"), "the 402 says which USD target and rate priced it");
     ok(peg1.json.launch.launch_usd === 5 && peg1.json.launch.list_usd === 10 && peg1.json.launch.usd_per_xlm === 0.5, "launch block speaks USD now");
+    ok(peg1.headers["access-control-allow-origin"] === "https://paydlux.com", "door answers carry buy-page CORS (browser checkout works)");
     const peg2 = await apiPeg(PORT + 1, { path: "/door", method: "POST", body: JSON.stringify({ url: "https://api.test/y", email: "peg2@paydlux.com" }) });
     ok(rateCalls === 1, "rate feed cached across orders (one fetch for two orders)");
     const pegStats = await apiPeg(PORT + 1, { path: "/stats" });

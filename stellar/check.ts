@@ -311,7 +311,11 @@ export function startCheck(cfg: CheckConfig) {
           for await (const c of req) { raw += c; if (raw.length > 16_000) break; }
           try { dbody = raw ? JSON.parse(raw) : null; } catch { dbody = null; }
         }
-        await door(req, res, url, send, dbody);
+        // The buy page (paydlux.com/buy/) buys a door from the browser — same
+        // simple-request, pinned-origin CORS as /free and /waitlist.
+        const doorSend = (code: number, body: any, extra?: Record<string, string>) =>
+          send(code, body, { "access-control-allow-origin": "https://paydlux.com", ...(extra ?? {}) });
+        await door(req, res, url, doorSend, dbody);
         return;
       }
       send(404, { error: "not_found", hint: "POST /check {url, vault?}; then GET /check?order=ID&tx=HASH" }); return;
