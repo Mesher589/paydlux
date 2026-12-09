@@ -13,7 +13,7 @@
 // plus the verdict carries no receipt/proof, so the paid check remains the
 // product (ledger-verifiable proof, x402 payment response).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { OrderBook, verifyIncomingPayment, type Network } from "./receive.js";
@@ -55,7 +55,7 @@ export type CheckConfig = {
   launch?: { file: string; perIpPerDay?: number; globalPerDay?: number };
 };
 
-type Pending = { url: string; claim: string; createdAt: number; delivered?: boolean };
+type Pending = { url: string; claim: string; createdAt: number; delivered?: boolean; ip?: string; ua?: string; host?: string };
 
 // Funnel counters: opened vs paid vs free vs expired-abandoned. Persisted so
 // a restart never erases the day's evidence of where the funnel leaks.
@@ -104,9 +104,31 @@ export function startCheck(cfg: CheckConfig) {
     for (const [id, p] of pending) {
       if (p.createdAt < cut) {
         pending.delete(id);
-        if (!p.delivered) { funnel.expired++; saveFunnel(); }
+        if (!p.delivered) { funnel.expired++; saveFunnel(); logEvent({ e: "expire", order: id, ip: p.ip, ua: p.ua, host: p.host }); }
       }
     }
+  };
+
+  // Where do buyers walk away? That is the product question, so we keep our
+  // OWN ledger of it, next to the funnel counters: one line per funnel event
+  // (open/poll/paid/expire/free), with a HASHED ip and a coarse visitor class
+  // (browser = a human, agent = code). Never a name, never a raw address,
+  // never the full URL — host only. A broken log can never take the API down.
+  const eventsFile = cfg.funnelFile ? path.join(path.dirname(cfg.funnelFile), "check-funnel-events.jsonl") : null;
+  const ipTag = (ip: string) => createHash("sha256").update("paydlux-evtsalt-v1|" + ip).digest("hex").slice(0, 10);
+  const uaClass = (ua: string): "browser" | "agent" | "other" => {
+    if (/bot|spider|crawl|curl|wget|python|axios|node-fetch|got|undici|go-http|java|okhttp|httpx|reqwest|headless|grpc/i.test(ua)) return "agent";
+    if (/^Mozilla\//.test(ua)) return "browser";
+    return "other";
+  };
+  const hostOf = (u: string) => { try { return new URL(u).host; } catch { return "?"; } };
+  const logEvent = (ev: Record<string, unknown>) => {
+    if (!eventsFile) return;
+    try {
+      if (existsSync(eventsFile) && statSync(eventsFile).size > 8_000_000) return; // 8 MB ceiling; counters survive
+      if (path.dirname(eventsFile)) mkdirSync(path.dirname(eventsFile), { recursive: true });
+      appendFileSync(eventsFile, JSON.stringify({ t: new Date().toISOString().slice(0, 19), ...ev }) + "\n");
+    } catch { /* diagnostics only */ }
   };
 
   // Delivery of a paid report is bound to a claim secret that ONLY appears
@@ -189,6 +211,7 @@ export function startCheck(cfg: CheckConfig) {
         const ip = clientIp(req);
         if ((funnel.freeByIp[ip] ?? 0) >= freeIpCap || funnel.freeToday >= freeGlobalCap) {
           funnel.freeBlocked++; saveFunnel();
+          logEvent({ e: "free_blocked", ip: ipTag(ip), ua: uaClass(String(req.headers["user-agent"] ?? "")), host: hostOf(body.url) });
           send(429, {
             error: "free_limit_exceeded", limit: `${freeIpCap} per IP per day`,
             buy: `POST /check {"url":"${body.url}"} pays ${cfg.price} XLM for a ledger-proven report`,
@@ -198,6 +221,7 @@ export function startCheck(cfg: CheckConfig) {
         const report = await probeEndpoint(body.url, { resolve: cfg.probeResolve, transport: cfg.probeTransport });
         funnel.free++; funnel.freeToday++; funnel.freeByIp[ip] = (funnel.freeByIp[ip] ?? 0) + 1;
         saveFunnel();
+        logEvent({ e: "free", ip: ipTag(ip), ua: uaClass(String(req.headers["user-agent"] ?? "")), host: hostOf(body.url) });
         send(200, {
           data: { checked: body.url, report, tier: "free-quick" },
           note: "quick verdict — the paid check adds the ledger-verified receipt and an x402 payment response",
@@ -330,6 +354,7 @@ export function startCheck(cfg: CheckConfig) {
       funnel.delivered++;
       if (pend) pend.delivered = true;
       saveFunnel();
+      logEvent({ e: "paid", order: order.id, ip: pend?.ip, ua: pend?.ua, host: pend ? hostOf(pend.url) : undefined });
       // The pending entry (and its claim) deliberately survives delivery so a
       // retry with the same claim gets a clean 409, not a confusing 403; the
       // hourly sweep removes it.
@@ -351,7 +376,8 @@ export function startCheck(cfg: CheckConfig) {
       if (!order) { send(404, { error: "unknown_order", hint: "the order expired; ask for a new one" }); return; }
       const pend = pending.get(order.id);
       if (!pend || !sameClaim(pend.claim)) { send(403, { error: "claim_required" }); return; }
-      if (order.redeemedTx) { send(200, { paid: true, tx: order.redeemedTx, order: order.id }); return; }
+      if (order.redeemedTx) { logEvent({ e: "poll", order: asked, paid: true, ip: ipTag(clientIp(req)), ua: uaClass(String(req.headers["user-agent"] ?? "")) }); send(200, { paid: true, tx: order.redeemedTx, order: order.id }); return; }
+      logEvent({ e: "poll", order: asked, paid: false, ip: ipTag(clientIp(req)), ua: uaClass(String(req.headers["user-agent"] ?? "")) });
       send(202, { paid: false, order: order.id, memo: order.memo, reason: "no payment seen for this order yet" });
       return;
     }
@@ -363,8 +389,10 @@ export function startCheck(cfg: CheckConfig) {
     }
     const order = book.issue(cfg.price, { code: "XLM" }, body.vault ? String(body.vault) : undefined);
     const claimSecret = randomBytes(12).toString("hex");
-    pending.set(order.id, { url: body.url, claim: claimSecret, createdAt: Date.now() });
+    const who = { ip: ipTag(clientIp(req)), ua: uaClass(String(req.headers["user-agent"] ?? "")), host: hostOf(body.url) };
+    pending.set(order.id, { url: body.url, claim: claimSecret, createdAt: Date.now(), ...who });
     funnel.issued++; saveFunnel();
+    logEvent({ e: "open", order: order.id, ...who });
     const t = terms(order, claimSecret);
     send(402, { error: "payment_required", ...t }, { "x-payment": JSON.stringify(t) });
   });

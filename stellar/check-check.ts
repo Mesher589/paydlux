@@ -76,7 +76,7 @@ const main = async () => {
   const FUNNEL_FILE = process.env.TMPDIR ? process.env.TMPDIR + "paydlux-funnel-test.json" : "/tmp/paydlux-funnel-test.json";
   const DOOR_FILE = FUNNEL_FILE.replace("funnel", "door-subs");
   const LAUNCH_FILE = FUNNEL_FILE.replace(/[^/]+$/, "launch-test.json");
-  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "waitlist.json"), { force: true }); fs.rmSync(LAUNCH_FILE, { force: true }); } catch {}
+  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "waitlist.json"), { force: true }); fs.rmSync(LAUNCH_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "check-funnel-events.jsonl"), { force: true }); } catch {}
   const srv = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE, fetchJson: dyn,
     probeResolve: async () => ["93.184.216.34"], // example.com's old public IP — keeps happy path off real DNS
     probeTransport: (o) => probe402(o), funnelFile: FUNNEL_FILE, freePerIpPerDay: 3, freeGlobalPerDay: 100,
@@ -110,6 +110,15 @@ const main = async () => {
     ok(/^[0-9a-f]{24}$/.test(o1.claim) && o1.hdr.includes(o1.claim), "402 issues a 128-bit claim secret (in body + x-payment)");
     const bad: any = (await api(`/check?order=${o1.order}&tx=notreal&claim=${o1.claim}`)).json;
     ok((bad as any).error === "not_paid_yet" && (bad as any).reason.includes("not a transaction hash"), "junk tx → 202 not_paid_yet");
+    {
+      // The walk-away ledger: every funnel move is one line, hashed ip + class only.
+      const evFile = FUNNEL_FILE.replace(/[^/]+$/, "check-funnel-events.jsonl");
+      const lines = fs.existsSync(evFile) ? fs.readFileSync(evFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+      const open = lines.find((l: any) => l.e === "open" && l.order === o1.order);
+      const pollEv = lines.find((l: any) => l.e === "poll" && l.order === o1.order);
+      ok(!!open && typeof open.ip === "string" && /^[0-9a-f]{10}$/.test(open.ip) && ["browser", "agent", "other"].includes(open.ua), "funnel event log records the open with hashed ip + visitor class (never a raw address)");
+      ok(!!pollEv && pollEv.paid === false, "funnel event log records the unpaid poll (this is the walk-away line)");
+    }
     const unk = await api(`/check?order=ord_nope&tx=${"ab".repeat(32)}`);
     ok(unk.status === 400, "unknown order + tx → 400");
     // The on-chain race: a watcher who read memo=ord_… off a stranger's
