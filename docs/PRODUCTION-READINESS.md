@@ -9,6 +9,12 @@ code-level detail lives in SECURITY.md. The formal trio:
 [`PRODUCTION-ROADMAP.md`](PRODUCTION-ROADMAP.md) (P0/P1/P2 backlog with
 current implementation status).
 
+> **Bookkeeping rule (2026-12-08):** `PRODUCTION-ROADMAP.md` is the live
+> status keeper. This document is the full gate list; every `[x]` below cites
+> the test or CI job that pins it, so an unchecked box here can never quietly
+> mean "we forgot to tick it". Last reconciled against **v0.1.37** after the
+> round-8 review, which flagged this list as stale.
+
 ## P0 status (2026-12-07): COMPLETE
 
 All five P0 blocks are done, each with adversarial tests pinned to real
@@ -123,43 +129,69 @@ below are mostly per-user questions, not our custody problem.
       pending? SDK, MCP, portal and reconciliation must all use the same answer.
 
 ### 2. Wallet and key security
-- [ ] The app verifies the on-chain account really has the expected signers and
-      thresholds before operating — today it reads them out, it must verify them.
+- [x] The app verifies the on-chain account really has the expected signers and
+      thresholds before operating — `verifyVaultShape` compares the Horizon
+      record AND the SDK account shape, refuses a missing signer, a stranger at
+      weight 1, and even a stranger at weight 0 ("we do not vouch for keys we
+      cannot name"), pinned by `vault-shape-check` in CI.
 - [x] The seller CLI refuses a key file other users can read (round 5 — the
       comment promised it, now the code does it, like the MCP server already did).
 - [ ] The escrow buyer key is a dedicated, lightly funded account, never the
       treasury wallet; ideally an isolated signing service that checks each
-      transaction itself before signing.
+      transaction itself before signing. The rule is documented
+      ([`KEY-RESPONSIBILITY.md`](KEY-RESPONSIBILITY.md), "the other
+      credentials"); making it the only way the code can be configured is open.
 - [ ] Key rotation, recovery from a lost or compromised device, vault
       migration, emergency suspension — documented AND rehearsed on testnet.
+      Rehearsal is running: drill Run 1 passed backup/restore and
+      capability-rotation with evidence
+      ([`GATE4-EVIDENCE.md`](GATE4-EVIDENCE.md)); key rotation and the STOP
+      exercise are Run 1b.
 
 ### 3. Payment and escrow
-- [ ] Payment state survives a restart (a parked approval must not be lost
-      because the server rebooted while the human was asleep).
-- [ ] Submitting a payment whose result is ambiguous (timeout after broadcast)
-      is reconciled against the ledger, never blindly retried.
+- [x] Payment state survives a restart (a parked approval must not be lost
+      because the server rebooted while the human was asleep) — pinned:
+      `payment-store-check` §5 (a fresh process sees the same truth) and §17
+      (`recoverOpen` restores what the dead process owed, decided requests
+      inside their grace window included, with ORIGINAL deadlines — v0.1.36).
+- [x] Submitting a payment whose result is ambiguous (timeout after broadcast)
+      is reconciled against the ledger, never blindly retried — one classifier
+      (`classifyStatusRecord`) decides every ledger verdict; `pending` holds,
+      only a recognised terminal outcome moves money; reconciliation requires
+      an explicit `successful === true` — a malformed or missing field is NOT
+      "not-failed" (`submit-verdict-check`, pinned v0.1.36).
 - [x] Status polling is bound to the exact handle + URL a real purchase issued
       (round 4/5).
-- [ ] No EVM rail can be switched on: the Solidity prototype stays unshipped
-      until it passes these same gates.
+- [x] No EVM rail can be switched on: the Solidity prototype stays unshipped
+      until it passes these same gates — the published npm package contains
+      zero .sol or EVM-rail files (checked against the packed tarball), and the
+      network parameter only accepts `testnet` or `public`.
 
 ### 4. Application and network security
 - [x] SSRF guard, IPv6 classifier, byte-accurate response caps — adversarial
       tests in CI (round 5 made the cap count real bytes, not JavaScript
       characters).
-- [ ] Portal auth, CSRF, XSS test suite on the desk/phone app.
+- [x] Portal auth, CSRF, XSS test suite on the desk/phone app — `portal-check`
+      (no capability → 403, wrong capability → 403, CSP on every response
+      including the 403, rotation never strands the old link) and `xss-check`
+      (XSS flags + cross-origin POST refused before touching money), both in CI.
 - [x] The phone's approval screen is proven to show exactly what the signed
       bytes say (XDR-decoder oracle fuzz, in CI).
 - [ ] Production rate limits and access controls on every endpoint.
 
 ### 5. Operations and assurance
-- [ ] CI tests the published npm package itself, not just the repo source.
+- [x] CI tests the published npm package itself, not just the repo source —
+      CI packs the artifact and does a clean install-and-smoke of the EXACT
+      packed tarball, and `test:dist` runs `dist-check` against built output.
 - [x] Secret scan of the tree in CI; dependencies currently unpinned (lockfile
       audit + Dependabot still to enable).
 - [ ] Monitoring: ledger reconciliation as a scheduled job (the budget counts
       from the ledger — an alarm on drift is cheap insurance), uptime alerts,
       alerting when a parked approval sits unclaimed near budget exhaustion.
-- [ ] Backups and disaster recovery rehearsed.
+- [ ] Backups and disaster recovery rehearsed. Testnet rehearsal Run 1 is
+      closed with byte-level evidence
+      ([`GATE4-EVIDENCE.md`](GATE4-EVIDENCE.md)); the mainnet-scale rehearsal
+      (small real money, full buyer leg) is not.
 - [ ] One independent (human) security review resolved, before third-party funds.
 
 ### 6. Commercial readiness
