@@ -181,7 +181,7 @@ const main = async () => {
     const FREE = (ip: string) => api("/free", { method: "POST", body: JSON.stringify({ url: "https://probe-target.example/api" }), headers: { "x-forwarded-for": ip } });
     const g = await api("/free", {}, HOST);
     ok(g.status === 400, "GET /free → 400 (POST only)");
-    const bad = await api("/free", { method: "POST", body: "{}", headers: { "x-forwarded-for": "8.8.8.1" } });
+    const bad = await api("/free", { method: "POST", body: "{}", headers: { "x-forwarded-for": "8.8.8.1", origin: "https://paydlux.com" } });
     ok(bad.status === 400, "POST /free without url → 400");
     ok(bad.headers["access-control-allow-origin"] === "https://paydlux.com", "/free answers are readable by the paydlux.com page (web form CORS)");
     const before = await api("/stats");
@@ -267,9 +267,9 @@ const main = async () => {
     ok(wlRaw.headers["access-control-allow-origin"] === "https://paydlux.com", "waitlist responses carry the page-origin CORS header");
 
     // flagship intake (the /setup/ form queue): validated, capped, persisted
-    const la1 = await api("/launch", { method: "POST", body: JSON.stringify({ email: " Founder@Paydlux.com ", buys: " weather data from api.example.com ", cap_usd: 20, platform: "Claude" }) });
+    const la1 = await api("/launch", { method: "POST", body: JSON.stringify({ email: " Founder@Paydlux.com ", buys: " weather data from api.example.com ", cap_usd: 20, platform: "Claude" }), headers: { origin: "https://www.paydlux.com" } });
     ok(la1.status === 200 && la1.json?.ok === true && la1.json.position === 1, "launch request accepted, queue position reported");
-    ok(la1.headers["access-control-allow-origin"] === "https://paydlux.com", "launch responses carry the page-origin CORS header");
+    ok(la1.headers["access-control-allow-origin"] === "https://www.paydlux.com", "launch responses echo the page-origin CORS header (bare and www both work)");
     const laFile1 = JSON.parse(fs.readFileSync(LAUNCH_FILE, "utf8"));
     ok(laFile1[0]?.email === "founder@paydlux.com" && laFile1[0]?.buys === "weather data from api.example.com" && laFile1[0]?.cap_usd === 20, "launch record persisted with normalized fields");
     const la2 = await api("/launch", { method: "POST", body: JSON.stringify({ email: "two@example.com", buys: "price feeds for market research", cap_usd: 5 }) });
@@ -286,9 +286,9 @@ const main = async () => {
     ok(statsLa?.launch?.today === 2 && statsLa?.launch?.total === 2, "/stats shows the launch queue count");
 
     // ---- USD-pegged door: the order carries $5 worth of XLM at the rate we saw ----
-    const apiPeg = (port: number, init: { path: string; method?: string; body?: string }) => new Promise<any>((resolve, reject) => {
+    const apiPeg = (port: number, init: { path: string; method?: string; body?: string; origin?: string }) => new Promise<any>((resolve, reject) => {
       const req = http.request({ host: "127.0.0.1", port, path: init.path, method: init.method ?? "GET",
-        headers: { host: HOST, "content-type": "application/json", ...(init.body ? { "content-length": Buffer.byteLength(init.body) } : {}) } }, (res) => {
+        headers: { host: HOST, "content-type": "application/json", ...(init.origin ? { origin: init.origin } : {}), ...(init.body ? { "content-length": Buffer.byteLength(init.body) } : {}) } }, (res) => {
         let raw = ""; res.on("data", (c) => (raw += c));
         res.on("end", () => { let j: any = null; try { j = JSON.parse(raw); } catch {} resolve({ status: res.statusCode ?? 0, json: j, headers: res.headers }); });
       });
@@ -305,7 +305,10 @@ const main = async () => {
     ok(peg1.status === 402 && Number(peg1.json.maxAmountRequired) === 10, "pegged door: $5 launch at 0.5 USD/XLM prices the order at 10 XLM");
     ok(String(peg1.json.price_now).includes("US$5 at 0.5"), "the 402 says which USD target and rate priced it");
     ok(peg1.json.launch.launch_usd === 5 && peg1.json.launch.list_usd === 10 && peg1.json.launch.usd_per_xlm === 0.5, "launch block speaks USD now");
-    ok(peg1.headers["access-control-allow-origin"] === "https://paydlux.com", "door answers carry buy-page CORS (browser checkout works)");
+    const pegWww = await apiPeg(PORT + 1, { path: "/door", method: "POST", origin: "https://www.paydlux.com", body: JSON.stringify({ url: "https://api.test/z", email: "peg@paydlux.com" }) });
+    ok(pegWww.status === 402 && pegWww.headers["access-control-allow-origin"] === "https://www.paydlux.com", "www page origin is echoed — checkout works on www.paydlux.com too");
+    const pegEvil = await apiPeg(PORT + 1, { path: "/door", method: "POST", origin: "https://evil.example", body: JSON.stringify({ url: "https://api.test/z", email: "x@evil.example" }) });
+    ok(pegEvil.status === 402 && !pegEvil.headers["access-control-allow-origin"], "foreign origins get no CORS — they can open an order but never read it");
     const peg2 = await apiPeg(PORT + 1, { path: "/door", method: "POST", body: JSON.stringify({ url: "https://api.test/y", email: "peg2@paydlux.com" }) });
     ok(rateCalls === 1, "rate feed cached across orders (one fetch for two orders)");
     const pegStats = await apiPeg(PORT + 1, { path: "/stats" });

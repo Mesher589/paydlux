@@ -148,6 +148,15 @@ export function startCheck(cfg: CheckConfig) {
     note: "is endpoint safe before your agent pays it; verified on the ledger",
   });
 
+  // The pages live on BOTH paydlux.com and www.paydlux.com, and the browser
+  // only lets a page read a cross-origin response if the header echoes the
+  // page's EXACT origin — so we echo either of ours and stay silent to all
+  // others (the old pin-to-bare-domain line broke checkout for www visitors).
+  const pageCors = (rq: IncomingMessage): Record<string, string> => {
+    const o = String(rq.headers.origin ?? "");
+    return o === "https://paydlux.com" || o === "https://www.paydlux.com"
+      ? { "access-control-allow-origin": o, "vary": "origin" } : {};
+  };
   const door = cfg.door ? createDoorHandler({ ...cfg.door, network: cfg.network }) : null;
   const launchCfg = cfg.launch ?? null;
   const loadLaunch = (): any[] => {
@@ -197,7 +206,7 @@ export function startCheck(cfg: CheckConfig) {
       // The web form on paydlux.com/check/ calls this directly, so the page
       // origin must be allowed to read the verdict (simple-request pattern:
       // the form sends text/plain to stay preflight-free).
-      const fcors = { "access-control-allow-origin": "https://paydlux.com" };
+      const fcors = pageCors(req);
       if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /free with {"url": "https://…"}' }, fcors); return; }
       let raw = "";
       for await (const c of req) { raw += c; if (raw.length > 16_000) break; }
@@ -250,7 +259,7 @@ export function startCheck(cfg: CheckConfig) {
     }
     if (p !== "/check") {
       if (p === "/waitlist") {
-        const cors = { "access-control-allow-origin": "https://paydlux.com" };
+        const cors = pageCors(req);
         if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /waitlist {"email":"…","topic":"fixes"}' }, cors); return; }
         let raw = "";
         for await (const c of req) { raw += c; if (raw.length > 4000) break; }
@@ -272,7 +281,7 @@ export function startCheck(cfg: CheckConfig) {
       // Flagship intake: /setup/ posts here. Validated, rate-limited, persisted
       // with the same primitives as the waitlist. Emails live on THIS disk only.
       if (p === "/launch" && launchCfg) {
-        const cors = { "access-control-allow-origin": "https://paydlux.com" };
+        const cors = pageCors(req);
         if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /launch {"email","buys","cap_usd","platform"}' }, cors); return; }
         let raw = "";
         for await (const c of req) { raw += c; if (raw.length > 4000) break; }
@@ -312,9 +321,9 @@ export function startCheck(cfg: CheckConfig) {
           try { dbody = raw ? JSON.parse(raw) : null; } catch { dbody = null; }
         }
         // The buy page (paydlux.com/buy/) buys a door from the browser — same
-        // simple-request, pinned-origin CORS as /free and /waitlist.
+        // pinned-origin CORS as /free and /waitlist.
         const doorSend = (code: number, body: any, extra?: Record<string, string>) =>
-          send(code, body, { "access-control-allow-origin": "https://paydlux.com", ...(extra ?? {}) });
+          send(code, body, { ...pageCors(req), ...(extra ?? {}) });
         await door(req, res, url, doorSend, dbody);
         return;
       }
