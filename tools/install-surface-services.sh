@@ -32,8 +32,8 @@ install_one() {
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$NODE_BIN</string>
-    <string>tsx</string>
+    <string>/bin/bash</string>
+    <string>$REPO/tools/surface-runner.sh</string>
 $(printf '    <string>%s</string>\n' "$@")
   </array>
   <key>WorkingDirectory</key><string>$REPO</string>
