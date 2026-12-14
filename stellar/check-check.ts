@@ -59,11 +59,12 @@ const stubProbe = (status: number, headers: Record<string, string> = {}, text = 
   return t;
 };
 
-async function order(srv: any, url = "https://probe-target.example/api"): Promise<{ order: string; memo: string; claim: string; hdr: string }> {
+async function order(srv: any, url = "https://probe-target.example/api"): Promise<{ order: string; memo: string; claim: string; hdr: string; prHdr: string }> {
   const r = await api("/check", { method: "POST", body: JSON.stringify({ url }) });
   const j: any = r.json;
   currentMemo = j.memo;
-  return { order: j.order, memo: j.memo, claim: String(j.claim ?? ""), hdr: String(r.headers["x-payment"] ?? "") };
+  return { order: j.order, memo: j.memo, claim: String(j.claim ?? ""), hdr: String(r.headers["x-payment"] ?? ""),
+    prHdr: String(r.headers["payment-required"] ?? "") };
 }
 
 const main = async () => {
@@ -90,6 +91,20 @@ const main = async () => {
   { const r = await api("/terms"); const j: any = r.json; ok(j.maxAmountRequired === PRICE && j.payTo === PAYEE, "/terms publishes price and payee"); }
   { const r = await api("/"); ok(r.status === 402 && /payment_required/.test(String(r.json?.error)) && String(r.json?.price).includes(PRICE), "GET / -> 402 self-describing (a metered front door speaks 402)"); }
   {
+    // x402-conformance P2-P4: the 402 must carry a decodable V2 PaymentRequired
+    // in PAYMENT-REQUIRED (base64 JSON) with complete accepts entries. Pinned
+    // because the live suite graded P2-fail on 2026-12-14 and 191 opened
+    // orders died unpaid at the spec client's parse step.
+    const r = await api("/");
+    const pr = JSON.parse(Buffer.from(String(r.headers["payment-required"] ?? ""), "base64").toString());
+    const a = pr?.accepts?.[0];
+    ok(pr?.x402Version === 2 && pr?.resource === "https://" + HOST + "/" && Array.isArray(pr?.accepts) && pr.accepts.length === 1
+      && a?.scheme === "exact" && a?.network === "stellar:testnet" && a?.amount === "1000000"
+      && a?.asset === "native" && a?.payTo === PAYEE && a?.maxTimeoutSeconds === 3600,
+      "GET / 402 carries decodable V2 Payment-Required (0.1 XLM = 1000000 stroops, CAIP-2 stellar:testnet)");
+    ok(JSON.stringify(r.json?.accepts) === JSON.stringify(pr.accepts), "GET / 402 body and header carry the SAME offer (no drift)");
+  }
+  {
     // simulate the tunnel forwarding plain HTTP: Cloudflare sets x-forwarded-proto
     const fwd: any = await new Promise((resolve, reject) => {
       const rq = http.request({ host: "127.0.0.1", port: PORT, path: "/terms", headers: { host: HOST, "x-forwarded-proto": "http" } }, (rs) => {
@@ -108,6 +123,15 @@ const main = async () => {
     ok((poll as any).paid === false && (poll as any).order === o1.order && srv.book.size === sizeBefore, "poll reuses order, mints nothing");
     ok(o1.hdr.includes("maxAmountRequired") && o1.memo.startsWith("ord_"), "402 carries x-payment header + unguessable memo");
     ok(/^[0-9a-f]{24}$/.test(o1.claim) && o1.hdr.includes(o1.claim), "402 issues a 128-bit claim secret (in body + x-payment)");
+    {
+      // The issued-order 402 must carry the same V2 offer, bound to THIS order.
+      const pr = JSON.parse(Buffer.from(o1.prHdr, "base64").toString());
+      ok(pr?.x402Version === 2 && pr?.resource === "https://" + HOST + "/check"
+        && pr?.accepts?.[0]?.amount === "1000000" && pr?.accepts?.[0]?.extra?.memo === o1.memo
+        && pr?.accepts?.[0]?.extra?.order === o1.order && pr?.accepts?.[0]?.extra?.paymentFlow === "upfront"
+        && !JSON.stringify(pr).includes(o1.claim),
+        "issued 402 V2 offer binds this order's memo+id, upfront flow — and never leaks the claim");
+    }
     const bad: any = (await api(`/check?order=${o1.order}&tx=notreal&claim=${o1.claim}`)).json;
     ok((bad as any).error === "not_paid_yet" && (bad as any).reason.includes("not a transaction hash"), "junk tx → 202 not_paid_yet");
     {

@@ -67,6 +67,15 @@ const FUNNEL_ZERO: Omit<FunnelState, "day"> = {
   issued: 0, delivered: 0, free: 0, freeBlocked: 0, expired: 0, freeToday: 0, freeByIp: {},
 };
 const utcDay = () => new Date().toISOString().slice(0, 10);
+
+// Stellar native XLM: the atomic unit is the stroop (1 XLM = 10^7). x402 V2
+// wants `amount` as atomic token units — an integer string, never a float.
+export function stroopsOf(xlm: string): string {
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(xlm.trim());
+  if (!m) return xlm; // never emit a half-parsed amount; echo what the caller gave
+  const frac = (m[2] ?? "").padEnd(7, "0").slice(0, 7);
+  return String(BigInt(m[1]) * 10_000_000n + BigInt(frac || "0"));
+}
 function loadFunnel(file?: string): FunnelState {
   const fresh: FunnelState = { ...FUNNEL_ZERO, day: utcDay() };
   if (!file || !existsSync(file)) return fresh;
@@ -147,6 +156,36 @@ export function startCheck(cfg: CheckConfig) {
     maxTimeoutSeconds: 3600, version: "1",
     note: "is endpoint safe before your agent pays it; verified on the ledger",
   });
+
+  // x402 V2 HTTP transport: the canonical PaymentRequired object lives in a
+  // base64 JSON `PAYMENT-REQUIRED` header. Without it, a spec-compliant client
+  // sees our 402 but cannot read what to pay — the x402-conformance suite
+  // graded that P2-fail on 2026-12-14 (191 orders opened, 0 paid: agents read
+  // our custom body only by accident). V1-style x-payment stays for our own
+  // checkout page and existing agents — additive, never a swap. `claim`
+  // deliberately never enters the header or offer: memo+order bind payment,
+  // claim binds delivery.
+  const x402Offer = (order?: { id: string; memo: string }, resourcePath = "/check") => {
+    const pr = {
+      x402Version: 2,
+      resource: `https://${cfg.hostname}${resourcePath}`,
+      accepts: [{
+        scheme: "exact",
+        network: `stellar:${cfg.network}`,        // CAIP-2 namespace:reference
+        amount: stroopsOf(cfg.price),             // atomic units (stroops), integer string
+        asset: "native",                          // Stellar native XLM
+        payTo: cfg.payee,
+        maxTimeoutSeconds: 3600,
+        extra: {
+          paymentFlow: "upfront",                 // funds final on-ledger before the probe runs
+          ...(order ? { memo: order.memo, order: order.id } : {}),
+          pay: `send exactly ${cfg.price} XLM (native) to ${cfg.payee} with memo ${order?.memo ?? "<order memo>"} on stellar:${cfg.network}`,
+          redeem: "GET /check?order=ID&tx=TX_HASH&claim=CLAIM (claim came from the 402 body)",
+        },
+      }],
+    };
+    return { pr, header: Buffer.from(JSON.stringify(pr)).toString("base64") };
+  };
 
   // The pages live on BOTH paydlux.com and www.paydlux.com, and the browser
   // only lets a page read a cross-origin response if the header echoes the
@@ -246,6 +285,7 @@ export function startCheck(cfg: CheckConfig) {
     // self-describing (how to buy, what it costs) without issuing an order —
     // issuance stays POST-only by design.
     if (p === "/") {
+      const v2 = x402Offer(undefined, "/");
       send(402, {
         error: "payment_required",
         service: "paydlux check — read a 402 endpoint's terms before your agent pays it",
@@ -254,7 +294,8 @@ export function startCheck(cfg: CheckConfig) {
         price: cfg.price + " XLM (native) on stellar:public",
         docs: "https://paydlux.com/check/",
         terms: "https://check.paydlux.com/terms",
-      });
+        x402Version: 2, resource: v2.pr.resource, accepts: v2.pr.accepts,
+      }, { "payment-required": v2.header });
       return;
     }
     if (p !== "/check") {
@@ -407,7 +448,9 @@ export function startCheck(cfg: CheckConfig) {
     funnel.issued++; saveFunnel();
     logEvent({ e: "open", order: order.id, ...who });
     const t = terms(order, claimSecret);
-    send(402, { error: "payment_required", ...t }, { "x-payment": JSON.stringify(t) });
+    const v2 = x402Offer(order, "/check");
+    send(402, { error: "payment_required", ...t, x402Version: 2, resource: v2.pr.resource, accepts: v2.pr.accepts },
+      { "x-payment": JSON.stringify(t), "payment-required": v2.header });
   });
 
   return {
