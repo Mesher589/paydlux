@@ -98,7 +98,7 @@ const main = async () => {
     const r = await api("/");
     const pr = JSON.parse(Buffer.from(String(r.headers["payment-required"] ?? ""), "base64").toString());
     const a = pr?.accepts?.[0];
-    ok(pr?.x402Version === 2 && pr?.resource === "https://" + HOST + "/" && Array.isArray(pr?.accepts) && pr.accepts.length === 1
+    ok(pr?.x402Version === 2 && pr?.resource?.url === "https://" + HOST + "/" && Array.isArray(pr?.accepts) && pr.accepts.length === 1
       && a?.scheme === "exact" && a?.network === "stellar:testnet" && a?.amount === "1000000"
       && a?.asset === "native" && a?.payTo === PAYEE && a?.maxTimeoutSeconds === 3600,
       "GET / 402 carries decodable V2 Payment-Required (0.1 XLM = 1000000 stroops, CAIP-2 stellar:testnet)");
@@ -126,7 +126,7 @@ const main = async () => {
     {
       // The issued-order 402 must carry the same V2 offer, bound to THIS order.
       const pr = JSON.parse(Buffer.from(o1.prHdr, "base64").toString());
-      ok(pr?.x402Version === 2 && pr?.resource === "https://" + HOST + "/check"
+      ok(pr?.x402Version === 2 && pr?.resource?.url === "https://" + HOST + "/check"
         && pr?.accepts?.[0]?.amount === "1000000" && pr?.accepts?.[0]?.extra?.memo === o1.memo
         && pr?.accepts?.[0]?.extra?.order === o1.order && pr?.accepts?.[0]?.extra?.paymentFlow === "upfront"
         && !JSON.stringify(pr).includes(o1.claim),

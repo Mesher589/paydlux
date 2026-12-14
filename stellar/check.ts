@@ -168,7 +168,7 @@ export function startCheck(cfg: CheckConfig) {
   const x402Offer = (order?: { id: string; memo: string }, resourcePath = "/check") => {
     const pr = {
       x402Version: 2,
-      resource: `https://${cfg.hostname}${resourcePath}`,
+      resource: { url: `https://${cfg.hostname}${resourcePath}` },  // V2 ResourceInfo: object with url
       accepts: [{
         scheme: "exact",
         network: `stellar:${cfg.network}`,        // CAIP-2 namespace:reference
