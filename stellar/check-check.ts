@@ -105,6 +105,21 @@ const main = async () => {
     ok(JSON.stringify(r.json?.accepts) === JSON.stringify(pr.accepts), "GET / 402 body and header carry the SAME offer (no drift)");
   }
   {
+    // P10: /.well-known/x402 must be a JSON object listing the tested URL, with
+    // declared terms EQUAL to a live 402 offer (case-insensitive) and the amount
+    // as a string of base units. Built from the same offer object, so equality
+    // is a drift canary, not a hope.
+    const m = await api("/.well-known/x402");
+    const j: any = m.json;
+    const live: any = JSON.parse(Buffer.from(String((await api("/")).headers["payment-required"] ?? ""), "base64").toString());
+    const la = live.accepts[0], ma = j?.resources?.[0]?.accepts?.[0];
+    const eq = (a: string, b: string) => String(a).toLowerCase() === String(b).toLowerCase();
+    ok(m.status === 200 && j?.x402Version === 2 && j?.resources?.[0]?.url === "https://" + HOST
+      && eq(ma?.scheme, la?.scheme) && eq(ma?.network, la?.network) && eq(ma?.asset, la?.asset)
+      && eq(ma?.payTo, la?.payTo) && ma?.amount === la?.amount && /^\d+$/.test(String(ma?.amount)),
+      "/.well-known/x402 manifest lists the tested URL with terms equal to the live 402 (P10)");
+  }
+  {
     // simulate the tunnel forwarding plain HTTP: Cloudflare sets x-forwarded-proto
     const fwd: any = await new Promise((resolve, reject) => {
       const rq = http.request({ host: "127.0.0.1", port: PORT, path: "/terms", headers: { host: HOST, "x-forwarded-proto": "http" } }, (rs) => {

@@ -221,6 +221,15 @@ export function startCheck(cfg: CheckConfig) {
 
     const url = new URL(req.url ?? "/", `http://${cfg.hostname}`);
     const p = url.pathname;
+    // x402 discovery manifest (draft-hawkins §3.2, as the conformance suite P10
+    // reads it — Ryan's field list, 2026-12-16). Built from the SAME offer object
+    // the live 402 emits, so a price change and the manifest can never drift:
+    // they ship in one deploy or not at all. Amount stays a string of base units.
+    if (p === "/.well-known/x402") {
+      const a = x402Offer().pr.accepts[0];
+      send(200, { x402Version: 2, resources: [{ url: `https://${cfg.hostname}`, accepts: [{ scheme: a.scheme, network: a.network, asset: a.asset, payTo: a.payTo, amount: a.amount }] }] });
+      return;
+    }
     if (p === "/terms") { send(200, terms()); return; }
     // Funnel counters, public and aggregate-only (no IPs, no URLs): the ONE
     // place we can see "orders opened but never paid" instead of guessing.
