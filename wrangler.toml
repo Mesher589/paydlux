@@ -18,13 +18,13 @@ name = "paydlux"
 # NOTE: 2026-10-30 shipped a version where the implicit ASSETS binding came
 # back undefined at runtime (asset-miss 500s; found live 2026-11-29). Pinned a
 # year back until that compat date is re-verified against Workers-with-assets.
-compatibility_date = "2025-10-30"
+compatibility_date = "2026-11-01"  # verified 2026-12-16 via throwaway worker: ASSETS binding alive with run_worker_first ONLY when binding is named explicitly below
 
 # One small script for the single dynamic route (/api/check* -> the checker).
 # Asset matches still bypass the worker entirely; the static site is unchanged.
 main = "src/site-worker.mjs"
 
-assets = { directory = "site" }
+assets = { directory = "site", run_worker_first = true, binding = "ASSETS" }
 
 [[routes]]
 pattern = "paydlux.com"

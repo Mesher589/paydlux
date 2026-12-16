@@ -13,6 +13,16 @@ const TARGET = "https://check.paydlux.com";
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    // Canonical host: the www custom domain used to answer with the same pages
+    // as the bare domain, so search engines counted every page twice (Bing
+    // Site Scan, Dec 2026). 301 the twin to the apex. Assets bypass the
+    // worker UNLESS run_worker_first (wrangler.toml) — keep that flag and the
+    // explicit binding together or the whole site 404s.
+    if (url.hostname === "www.paydlux.com") {
+      url.hostname = "paydlux.com";
+      url.protocol = "https:";
+      return Response.redirect(url.toString(), 301);
+    }
     if (url.pathname !== "/api/check" && !url.pathname.startsWith("/api/check/")) {
       // Asset hits never reach this line; a miss here means the asset router
       // had nothing. If the ASSETS binding is somehow absent (compat-date
