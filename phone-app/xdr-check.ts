@@ -68,7 +68,10 @@ const main = async () => {
   }
 
   let threw = "";
-  try { X.decodeSecretSeed(seed.slice(0, 55) + "A"); } catch (e: any) { threw = e.message; }
+  // replace the checksum char with one GUARANTEED different: picking a fixed
+  // "A" made this flaky ~1/32 of runs (when the random seed already ended in A
+  // the seed was not corrupted at all and nothing threw)
+  try { X.decodeSecretSeed(seed.slice(0, 55) + (seed[55] === "A" ? "B" : "A")); } catch (e: any) { threw = e.message; }
   ok(/checksum|mistyped/.test(threw), `a corrupted seed is refused: ${threw.slice(0, 46)}`);
   threw = "";
   try { X.decodeSecretSeed(kp.publicKey()); } catch (e: any) { threw = e.message; }
