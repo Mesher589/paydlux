@@ -1,0 +1,23 @@
+# x402-conformance url-mode run for the matrix (row: paydlux).
+# https://github.com/atsp-protocol/x402-conformance/blob/main/docs/RUN-IT-YOURSELF.md
+# Unpaid GETs only against our own live endpoint; consent words must match the
+# matrix-row issue ticks exactly or the automatic listing refuses the row.
+name: x402-conformance
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+jobs:
+  x402-conformance:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: atsp-protocol/x402-conformance/.github/workflows/conformance.yml@v1
+    with:
+      row: paydlux
+      mode: url
+      url: https://check.paydlux.com/
+      consent: listing,data_license,testnet_only,badge,unpaid_live

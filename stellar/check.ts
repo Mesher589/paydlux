@@ -227,7 +227,7 @@ export function startCheck(cfg: CheckConfig) {
     // they ship in one deploy or not at all. Amount stays a string of base units.
     if (p === "/.well-known/x402") {
       const a = x402Offer().pr.accepts[0];
-      send(200, { x402Version: 2, resources: [{ url: `https://${cfg.hostname}`, accepts: [{ scheme: a.scheme, network: a.network, asset: a.asset, payTo: a.payTo, amount: a.amount }] }] });
+      send(200, { x402Version: 2, repository: "github.com/Mesher589/paydlux", resources: [{ url: `https://${cfg.hostname}`, accepts: [{ scheme: a.scheme, network: a.network, asset: a.asset, payTo: a.payTo, amount: a.amount }] }] });
       return;
     }
     if (p === "/terms") { send(200, terms()); return; }

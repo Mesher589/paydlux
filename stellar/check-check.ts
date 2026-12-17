@@ -114,7 +114,8 @@ const main = async () => {
     const live: any = JSON.parse(Buffer.from(String((await api("/")).headers["payment-required"] ?? ""), "base64").toString());
     const la = live.accepts[0], ma = j?.resources?.[0]?.accepts?.[0];
     const eq = (a: string, b: string) => String(a).toLowerCase() === String(b).toLowerCase();
-    ok(m.status === 200 && j?.x402Version === 2 && j?.resources?.[0]?.url === "https://" + HOST
+    ok(m.status === 200 && j?.x402Version === 2 && j?.repository === "github.com/Mesher589/paydlux"
+      && j?.resources?.[0]?.url === "https://" + HOST
       && eq(ma?.scheme, la?.scheme) && eq(ma?.network, la?.network) && eq(ma?.asset, la?.asset)
       && eq(ma?.payTo, la?.payTo) && ma?.amount === la?.amount && /^\d+$/.test(String(ma?.amount)),
       "/.well-known/x402 manifest lists the tested URL with terms equal to the live 402 (P10)");
