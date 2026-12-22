@@ -3,6 +3,7 @@
 // something and a human has to approve the money.
 //
 //   npx -y @paydlux/agent mcp --file paydlux-mainnet.json
+//   npx -y @paydlux/agent mcp --demo    # look around: throwaway TESTNET vault, forced read-only
 //
 // This is the BUYER side of the protocol, and it is deliberately narrow. The
 // only signing key this process ever loads is the agent key: one of two signers
@@ -17,9 +18,11 @@
 // human allowed, what is already spent according to the ledger, whether a
 // specific payment would pass — and the one tool that moves anything returns
 // the handle and the human's link rather than pretending the answer is in.
-import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, statSync, realpathSync, unlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { buildFixtureVault } from "./ci-fixture.ts";
 import { Asset, Horizon, Keypair } from "@stellar/stellar-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -971,6 +974,29 @@ async function collectVaultFaults(cfg: Cfg): Promise<string[]> {
 }
 
 export async function start() {
+  // DEMO mode (--demo, opt-in): boot the server with NO vault of anyone's. A
+  // directory sandbox (Glama's health probe), the tour, or a curious stranger
+  // on a bare laptop can then list the tools and see live answers BEFORE
+  // anyone owns a vault — without --demo that same boot dies on "no vault
+  // file", which makes us invisible everywhere tools get health-checked.
+  // What it loads is a fresh fixture: random keys generated now, testnet
+  // funds from friendbot, the same builder CI pins. Read-only is FORCED, so
+  // no tool in this process can touch money, fixture or otherwise. An
+  // explicit --file (or PAYDLUX_VAULT_FILE) always wins — demo fills the
+  // absence of a vault, it never replaces a configured one.
+  if (flag("demo") && !arg("file") && !process.env.PAYDLUX_VAULT_FILE) {
+    const tmp = join(tmpdir(), `paydlux-demo-${process.pid}.json`);
+    console.error("paydlux mcp: DEMO mode — generating a throwaway TESTNET vault (fresh random keys, no real money)...");
+    try {
+      const addr = await buildFixtureVault(tmp);
+      console.error(`paydlux mcp: demo vault ${addr} on testnet — read-only forced for this session.`);
+    } catch (e) {
+      console.error(`paydlux mcp: demo vault generation failed (${(e as Error).message}) — is testnet Horizon reachable? Refusing to start.`);
+      process.exit(1);
+    }
+    process.on("exit", () => { try { unlinkSync(tmp); } catch { /* already gone */ } });
+    process.argv.push("--file", tmp, "--read-only");
+  }
   const file = resolve(process.cwd(), arg("file") ?? process.env.PAYDLUX_VAULT_FILE ?? "paydlux-vault.json");
   const cfg = load(file);
   // P1.3: if the config names no stop file, its default sits NEXT TO the

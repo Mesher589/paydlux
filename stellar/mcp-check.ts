@@ -256,5 +256,30 @@ ok("--allow-legacy-vault overrides, with the warning still printed", !/REFUSING/
   for (const f of [wT, fT]) { try { rmSync(f); } catch { /* gone */ } }
 }
 
+// 11. --demo: a stranger's machine boots with NO vault at all. This is exactly
+// what a directory sandbox (Glama's health probe) or a curious human on a bare
+// laptop does — if this boot fails, we are invisible in every listing that
+// health-checks servers. Demo generates its own testnet fixture, forces
+// read-only, and touches no money, fixture or otherwise.
+{
+  const demoDir = mkdtempSync(join(tmpdir(), "pdlx-demo-"));
+  const demoProbe = spawnSync(TSX, [SERVER, "--demo"], {
+    cwd: demoDir, encoding: "utf8", input: "", timeout: 120_000,
+    env: { ...process.env, PAYDLUX_VAULT_FILE: "", PAYDLUX_STATE_DB: join(demoDir, "d.db") },
+  });
+  const demoOut = `${demoProbe.stdout ?? ""}${demoProbe.stderr ?? ""}`;
+  ok("--demo boots from an empty directory, announcing the testnet demo", demoProbe.status === 0 && /DEMO mode/.test(demoOut), demoOut.slice(0, 220) || `exit ${demoProbe.status}`);
+  rmSync(demoDir, { recursive: true, force: true });
+}
+const demo = connect(["--demo"], { PAYDLUX_VAULT_FILE: "" });
+await (demo as any).ready;
+const demoTools: any = await demo.listTools();
+const demoNames: string[] = demoTools.tools.map((t: any) => t.name);
+ok("--demo lists the reading tools to a stranger", demoNames.includes("paydlux_status") && demoNames.includes("paydlux_payment_rules"), demoNames.join(", "));
+ok("--demo never lists a money tool", !demoNames.includes("paydlux_buy"), demoNames.join(", "));
+const demoStatus = await call(demo, "paydlux_status");
+ok("--demo answers status from a live testnet vault", !demoStatus.isError && /testnet|G[A-Z2-7]{40,}/.test(demoStatus.raw), demoStatus.raw.slice(0, 160));
+await (demo as any).close();
+
 console.log(fails ? `\n${fails} check(s) failed` : "\nall MCP checks passed");
 process.exit(fails ? 1 : 0);
