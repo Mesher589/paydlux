@@ -1720,7 +1720,10 @@ async function check() {
   const freeLimit = Number(arg("free-limit") ?? 5);
   if (!Number.isInteger(freeLimit) || freeLimit < 0 || freeLimit > 1000) bad("--free-limit must be a whole number 0..1000");
   const doorLaunchUsd = Number(arg("door-launch-usd") ?? 9.99);
-  const doorListUsd = Number(arg("door-list-usd") ?? 9.99);
+  // List price is what the door costs once the launch slots are gone. It lives
+  // in the code default (not a launchd arg) so the money number is reviewable
+  // in git and a service restart picks it up; the live value shows in /stats.
+  const doorListUsd = Number(arg("door-list-usd") ?? 19.99);
   const doorSlots = Number(arg("door-slots") ?? 5);
   if (!(doorLaunchUsd > 0) || !(doorListUsd >= doorLaunchUsd) || !Number.isInteger(doorSlots) || doorSlots < 0)
     bad("--door-launch-usd/--door-list-usd must be positive amounts with list >= launch, --door-slots a whole number");
