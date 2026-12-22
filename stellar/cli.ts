@@ -13,6 +13,7 @@
 // meant reading stellar/demo.ts and editing an array of routes in TypeScript.
 // A seller should type one command and get a price, a link, and a key to paste
 // into their bot.
+import { homedir } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { createServer } from "node:http";
 import { execSync, spawn } from "node:child_process";
@@ -1727,8 +1728,37 @@ async function check() {
   const doorSlots = Number(arg("door-slots") ?? 5);
   if (!(doorLaunchUsd > 0) || !(doorListUsd >= doorLaunchUsd) || !Number.isInteger(doorSlots) || doorSlots < 0)
     bad("--door-launch-usd/--door-list-usd must be positive amounts with list >= launch, --door-slots a whole number");
+  // Email-gate wiring (POST /claim on check.paydlux.com): mail through the
+  // Zoho mailbox ONLY if its secrets exist on this machine — a box without
+  // them still boots, /claim just answers 503. Token cached in-process:
+  // per-request refresh got rate-limited by Zoho (tools/mail.mjs lesson).
+  const claimSecret = (name: string) => { try { return readFileSync(resolve(homedir(), ".hermes", "secrets", name), "utf8").trim(); } catch { return ""; } };
+  let zohoTok = "";
+  let zohoTokExp = 0;
+  const zohoSend = async (to: string, subject: string, body: string) => {
+    if (!zohoTok || zohoTokExp - Date.now() < 120_000) {
+      const j: any = await fetch("https://accounts.zoho.eu/oauth/v2/token", {
+        method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: claimSecret("zoho-refresh-token.key"), client_id: claimSecret("zoho-client-id.key"), client_secret: claimSecret("zoho-client-secret.key") }),
+      }).then((r) => r.json());
+      if (!j.access_token) throw new Error("zoho token refresh failed: " + JSON.stringify(j).slice(0, 160));
+      zohoTok = String(j.access_token); zohoTokExp = Date.now() + Number(j.expires_in || 3600) * 1000;
+    }
+    const r = await fetch(`https://mail.zoho.eu/api/accounts/${claimSecret("zoho-account-id.key")}/messages`, {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: `Zoho-oauthtoken ${zohoTok}` },
+      // exactly these four keys are what the live API accepts (mail.mjs probed it)
+      body: JSON.stringify({ fromAddress: "support@paydlux.com", toAddress: to, subject, content: body }),
+    }).then((r) => r.text());
+    if (!/"code":\s*200/.test(r)) throw new Error("zoho send rejected: " + r.slice(0, 160));
+  };
+  const claimOn = ["zoho-refresh-token.key", "zoho-client-id.key", "zoho-client-secret.key", "zoho-account-id.key"].every((f) => claimSecret(f));
   const svc = startCheck({
     hostname: CHECK_HOST, payee: vaultAddress, network, price,
+    ...(claimOn ? { claim: {
+      mail: zohoSend,
+      claimsFile: process.env.PAYDLUX_CLAIMS_FILE ?? "logs/check-claims.json",
+      unlocksFile: process.env.PAYDLUX_UNLOCKS_FILE ?? "logs/free-unlocks.json",
+    } } : {}),
     funnelFile: process.env.PAYDLUX_CHECK_FUNNEL ?? "logs/check-funnel.json",
     freePerIpPerDay: freeLimit,
     door: {

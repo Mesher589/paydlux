@@ -53,6 +53,21 @@ export type CheckConfig = {
   // paydlux.com/setup/ queues a provisioning request. No key material ever
   // touches this box — it records intent; the founder provisions the vault.
   launch?: { file: string; perIpPerDay?: number; globalPerDay?: number };
+  // The email-gate on the free tier (2026-12-22). When an IP runs out of free
+  // verdicts, a *verified* email (one-time link, the click IS the auth) buys
+  // bonus free checks per day for a week. No dark patterns: the quota bonus is
+  // real, the scarcity is the real quota, and emails live on this disk only.
+  claim?: ClaimConfig;
+};
+
+export type ClaimConfig = {
+  mail: (to: string, subject: string, body: string) => Promise<void>; // send seam — tests inject, prod wires Zoho
+  claimsFile: string;
+  unlocksFile: string;
+  perIpPerDay?: number;   // link requests per IP per day (default 3)
+  globalPerDay?: number;  // links sent per day, all IPs (default 30)
+  bonusPerDay?: number;   // extra free verdicts per day while unlocked (default 5)
+  unlockDays?: number;    // days the unlock lasts (default 7)
 };
 
 type Pending = { url: string; claim: string; createdAt: number; delivered?: boolean; ip?: string; ua?: string; host?: string };
@@ -93,6 +108,23 @@ export function startCheck(cfg: CheckConfig) {
   const waitlistFile = waitlistPathFor(cfg.funnelFile);
   const freeIpCap = cfg.freePerIpPerDay ?? 5;
   const freeGlobalCap = cfg.freeGlobalPerDay ?? 500;
+  // Email-gate state: pending/used claim links, and per-IP unlocks. Raw emails
+  // live only in claimsFile (0600-worthy disk data, never served, never in
+  // events — events carry an irreversible hash, same as IPs).
+  const claimCfg = cfg.claim;
+  type Claim = { email: string; at: string; ip: string; token: string; status: "pending" | "verified" | "expired"; verifiedAt?: string; sentToday?: { day: string; n: number } };
+  const readJson = <T>(file: string, fresh: T): T => {
+    try { const j = JSON.parse(readFileSync(file, "utf8")); return j !== null && typeof j === "object" ? (j as T) : fresh; } catch { return fresh; }
+  };
+  const writeJson = (file: string, data: unknown) => {
+    try { const d = path.dirname(file); if (d) mkdirSync(d, { recursive: true }); writeFileSync(file, JSON.stringify(data)); } catch { /* best effort, same as waitlist */ }
+  };
+  const claims: Claim[] = claimCfg ? readJson<Claim[]>(claimCfg.claimsFile, []).filter((c) => c && typeof c.email === "string" && typeof c.token === "string") : [];
+  const unlocks = claimCfg ? readJson<Record<string, { emailHash: string; until: string }>>(claimCfg.unlocksFile, {}) : {};
+  const saveClaims = () => { if (claimCfg) writeJson(claimCfg.claimsFile, claims); };
+  const saveUnlocks = () => { if (claimCfg) writeJson(claimCfg.unlocksFile, unlocks); };
+  const emailHash = (e: string) => createHash("sha256").update("paydlux-claim-v1|" + e).digest("hex").slice(0, 16);
+  const unlockActive = (ip: string) => { const u = unlocks[ip]; return !!u && new Date(u.until).getTime() > Date.now(); };
   const saveFunnel = () => {
     if (!cfg.funnelFile) return;
     try {
@@ -244,6 +276,13 @@ export function startCheck(cfg: CheckConfig) {
         ...(launchCfg ? { launch: (() => { const t = new Date().toISOString().slice(0, 10); const l = loadLaunch();
           return { today: l.filter((r: any) => String(r.at).slice(0, 10) === t).length, total: l.length }; })() } : {}),
         waitlist_signups: loadWaitlist(waitlistFile).length,
+        ...(claimCfg ? {
+          claims: {
+            links_sent: claims.length,
+            verified: claims.filter((x) => x.status === "verified").length,
+            active_unlocks: Object.values(unlocks).filter((u) => new Date(u.until).getTime() > Date.now()).length,
+          },
+        } : {}),
         docs: "https://paydlux.com/check/",
       }, pageCors(req)); // paydlux.com pages read the live free-quota & launch-slot counters
       return;
@@ -266,11 +305,16 @@ export function startCheck(cfg: CheckConfig) {
       rollDay();
       if (freeIpCap > 0) {
         const ip = clientIp(req);
-        if ((funnel.freeByIp[ip] ?? 0) >= freeIpCap || funnel.freeToday >= freeGlobalCap) {
+        const unlocked = unlockActive(ip);
+        const ipCap = freeIpCap + (unlocked ? claimCfg?.bonusPerDay ?? 5 : 0);
+        if ((funnel.freeByIp[ip] ?? 0) >= ipCap || funnel.freeToday >= freeGlobalCap) {
           funnel.freeBlocked++; saveFunnel();
           logEvent({ e: "free_blocked", ip: ipTag(ip), ua: uaClass(String(req.headers["user-agent"] ?? "")), host: hostOf(body.url) });
           send(429, {
-            error: "free_limit_exceeded", limit: `${freeIpCap} per IP per day`,
+            error: "free_limit_exceeded", limit: `${ipCap} per IP per day`,
+            ...(claimCfg ? {
+              claim: `POST /claim {"email":"you@…"} — one click in your inbox unlocks ${claimCfg.bonusPerDay ?? 5} more per day for ${claimCfg.unlockDays ?? 7} days`,
+            } : {}),
             buy: `POST /check {"url":"${body.url}"} pays ${cfg.price} XLM for a ledger-proven report`,
           }, fcors);
           return;
@@ -278,7 +322,7 @@ export function startCheck(cfg: CheckConfig) {
         const report = await probeEndpoint(body.url, { resolve: cfg.probeResolve, transport: cfg.probeTransport });
         funnel.free++; funnel.freeToday++; funnel.freeByIp[ip] = (funnel.freeByIp[ip] ?? 0) + 1;
         saveFunnel();
-        logEvent({ e: "free", ip: ipTag(ip), ua: uaClass(String(req.headers["user-agent"] ?? "")), host: hostOf(body.url) });
+        logEvent({ e: "free", ip: ipTag(ip), ua: uaClass(String(req.headers["user-agent"] ?? "")), host: hostOf(body.url), ...(unlocked ? { unlocked: true } : {}) });
         send(200, {
           data: { checked: body.url, report, tier: "free-quick" },
           note: "quick verdict — the paid check adds the ledger-verified receipt and an x402 payment response",
@@ -326,6 +370,82 @@ export function startCheck(cfg: CheckConfig) {
           try { if (path.dirname(waitlistFile)) mkdirSync(path.dirname(waitlistFile), { recursive: true }); writeFileSync(waitlistFile, JSON.stringify(list)); } catch { /* best effort */ }
         }
         send(200, { ok: true, count: list.length, note: known ? "already on this list" : `you are #${list.length} for "${topic}"` }, cors);
+        return;
+      }
+      // Email-gate on the free tier. POST /claim {"email":…}: we mail a
+      // one-time link; opening it (GET /claim/verify?token=…) authenticates
+      // the address AND grants the bonus to the device that clicked — the
+      // founder's list only ever gets emails that clicked. Answers are
+      // identical whether the email is new, pending, or already unlocked:
+      // no enumeration of who has claimed.
+      if (p === "/claim") {
+        const cors = pageCors(req);
+        if (req.method !== "POST") { send(400, { error: "bad_request", hint: 'POST /claim {"email":"you@…"}' }, cors); return; }
+        let raw = "";
+        for await (const c of req) { raw += c; if (raw.length > 4000) break; }
+        let body: any = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+        const email = String(body?.email ?? "").trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { send(400, { error: "bad_request", hint: "a valid email is required" }, cors); return; }
+        if (!claimCfg) { send(503, { error: "claims_disabled" }, cors); return; }
+        const ip = clientIp(req);
+        const day = utcDay();
+        const sentToday = claims.filter((c) => c.at.slice(0, 10) === day);
+        if (sentToday.length >= (claimCfg.globalPerDay ?? 30)
+          || sentToday.filter((c) => c.ip === ip).length >= (claimCfg.perIpPerDay ?? 3)) {
+          send(429, { error: "claim_limit_exceeded" }, cors); return;
+        }
+        const known = claims.find((c) => c.email === email);
+        if (known && known.status === "pending" && Date.now() - new Date(known.at).getTime() < 15 * 60_000) {
+          send(200, { ok: true, note: "a link is already on its way — check spam too" }, cors); return;
+        }
+        const resend = known?.sentToday?.day === day ? known.sentToday.n : 0;
+        if (resend >= 3) { send(429, { error: "claim_limit_exceeded", note: "too many links for this address today" }, cors); return; }
+        const token = randomBytes(16).toString("hex");
+        const link = `https://${CHECK_HOST}/claim/verify?token=${token}`;
+        try {
+          await claimCfg.mail(email, "Your paydlux unlock link",
+            `You hit the free-check limit on paydlux.com.\n\n` +
+            `Open this link on the device you were checking from: ${link}\n\n` +
+            `One click verifies the address and unlocks ${claimCfg.bonusPerDay ?? 5} free quick verdicts per day for ${claimCfg.unlockDays ?? 7} days.\n\n` +
+            `If you did not ask for this, ignore the email — nothing is unlocked and nothing is charged.\n` +
+            `paydlux — read the terms before your agent pays.`);
+        } catch { send(502, { error: "mail_failed", note: "the link could not be sent — try again later" }, cors); return; }
+        if (known) Object.assign(known, { at: new Date().toISOString(), ip, token, status: "pending" as const, verifiedAt: undefined, sentToday: { day, n: resend + 1 } });
+        else claims.push({ email, at: new Date().toISOString(), ip, token, status: "pending", sentToday: { day, n: 1 } });
+        saveClaims();
+        logEvent({ e: "claim_sent", ip: ipTag(ip), ua: uaClass(String(req.headers["user-agent"] ?? "")), email: emailHash(email) });
+        send(200, { ok: true, note: "check your inbox (and spam) — one click unlocks the bonus" }, cors);
+        return;
+      }
+      if (p === "/claim/verify") {
+        const token = url.searchParams.get("token") ?? "";
+        // constant-time compare without leaking lengths: hash both, compare digests
+        const dig = (s: string) => createHash("sha256").update(s).digest();
+        const c = claimCfg && token ? claims.find((x) => timingSafeEqual(dig(x.token), dig(token))) : undefined;
+        const page = (code: number, title: string, note: string) => {
+          res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
+          res.end(`<!doctype html><meta charset="utf-8"><title>${title}</title><meta name="viewport" content="width=device-width,initial-scale=1">`
+            + `<body style="font:16px/1.6 system-ui;max-width:34rem;margin:12vh auto;padding:0 1.2rem;color:#111">`
+            + `<h1 style="font-size:1.3rem">${title}</h1><p style="color:#555">${note}</p>`
+            + `<p><a href="https://paydlux.com/check/" style="color:#0b7285">Run your next free check →</a></p></body>`);
+        };
+        if (!c) { page(404, "That link is not ours", "Either it was mistyped or it never existed. Ask for a fresh one on the check page."); return; }
+        if (c.status !== "pending") { page(410, "That link was already used", "One click per email keeps the list real. If you changed device, request a fresh link on the check page."); return; }
+        if (Date.now() - new Date(c.at).getTime() > 60 * 60_000) { c.status = "expired"; saveClaims(); page(410, "That link expired", "They are valid for one hour. Ask for a fresh one on the check page."); return; }
+        const ip = clientIp(req);
+        c.status = "verified"; c.verifiedAt = new Date().toISOString();
+        // grant to the clicker AND to the device that asked (within the link's
+        // hour): same person often clicks from another network or address
+        // family (phone cellular vs laptop Wi-Fi) — both are theirs, the
+        // email owner still controls every granted address.
+        const until = new Date(Date.now() + (claimCfg!.unlockDays ?? 7) * 86_400_000).toISOString();
+        unlocks[ip] = { emailHash: emailHash(c.email), until };
+        if (c.ip !== ip && Date.now() - new Date(c.at).getTime() <= 60 * 60_000) unlocks[c.ip] = { emailHash: emailHash(c.email), until };
+        saveClaims(); saveUnlocks();
+        logEvent({ e: "claim_verified", ip: ipTag(ip), ua: uaClass(String(req.headers["user-agent"] ?? "")), email: emailHash(c.email) });
+        page(200, "Unlocked — free checks are back on this device",
+          `Your address is verified and this device now gets ${freeIpCap + (claimCfg!.bonusPerDay ?? 5)} free verdicts per day until the ${new Date(unlocks[ip].until).toISOString().slice(0, 10)}. No card, no subscription — the click was the whole signup.`);
         return;
       }
       // Flagship intake: /setup/ posts here. Validated, rate-limited, persisted

@@ -77,10 +77,14 @@ const main = async () => {
   const FUNNEL_FILE = process.env.TMPDIR ? process.env.TMPDIR + "paydlux-funnel-test.json" : "/tmp/paydlux-funnel-test.json";
   const DOOR_FILE = FUNNEL_FILE.replace("funnel", "door-subs");
   const LAUNCH_FILE = FUNNEL_FILE.replace(/[^/]+$/, "launch-test.json");
-  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "waitlist.json"), { force: true }); fs.rmSync(LAUNCH_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "check-funnel-events.jsonl"), { force: true }); } catch {}
+  const CLAIMS_FILE = FUNNEL_FILE.replace(/[^/]+$/, "check-claims-test.json");
+  const UNLOCKS_FILE = FUNNEL_FILE.replace(/[^/]+$/, "free-unlocks-test.json");
+  const mails: { to: string; subject: string; body: string }[] = [];
+  try { fs.rmSync(FUNNEL_FILE, { force: true }); fs.rmSync(DOOR_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "waitlist.json"), { force: true }); fs.rmSync(LAUNCH_FILE, { force: true }); fs.rmSync(FUNNEL_FILE.replace(/[^/]+$/, "check-funnel-events.jsonl"), { force: true }); fs.rmSync(CLAIMS_FILE, { force: true }); fs.rmSync(UNLOCKS_FILE, { force: true }); } catch {}
   const srv = startCheck({ hostname: HOST, payee: PAYEE, network: "testnet", price: PRICE, fetchJson: dyn,
     probeResolve: async () => ["93.184.216.34"], // example.com's old public IP — keeps happy path off real DNS
     probeTransport: (o) => probe402(o), funnelFile: FUNNEL_FILE, freePerIpPerDay: 3, freeGlobalPerDay: 100,
+    claim: { mail: async (to, subject, body) => { mails.push({ to, subject, body }); }, claimsFile: CLAIMS_FILE, unlocksFile: UNLOCKS_FILE },
     door: { payee: PAYEE, network: "testnet", launchPrice: "25", listPrice: "80", launchSlots: 2, subsFile: DOOR_FILE, fetchJson: dyn },
     launch: { file: LAUNCH_FILE, perIpPerDay: 2, globalPerDay: 50 } });
   await srv.listen(PORT);
@@ -256,6 +260,54 @@ const main = async () => {
       "funnel file on disk matches live counters (survives restart)");
     const r = await api("/");
     ok(String(r.json?.free).includes("/free"), "GET / 402 advertises the free path");
+  }
+
+  console.log("email gate (free cap → verified-email unlock):");
+  {
+    const FREE = (ip: string) => api("/free", { method: "POST", body: JSON.stringify({ url: "https://probe-target.example/api" }), headers: { "x-forwarded-for": ip } });
+    const CLAIM = (email: string, ip: string) => api("/claim", { method: "POST", body: JSON.stringify({ email }), headers: { "x-forwarded-for": ip, origin: "https://paydlux.com" } });
+    probe402 = stubProbe(402, { "x-payment": PAYJSON });
+    { const g = await api("/claim", {}, HOST); ok(g.status === 400, "GET /claim → 400 (POST only)"); }
+    { const b = await CLAIM("nope", "198.51.100.1"); ok(b.status === 400, "POST /claim with bad email → 400"); }
+    await FREE("198.51.100.2"); await FREE("198.51.100.2"); await FREE("198.51.100.2");
+    const blocked = await FREE("198.51.100.2");
+    ok(blocked.status === 429 && String(blocked.json?.claim).includes("/claim"), "429 at the cap advertises POST /claim as the way back");
+    const sent0 = mails.length;
+    const c1 = await CLAIM("Unlocker@Example.com ", "198.51.100.2");
+    ok(c1.status === 200 && mails.length === sent0 + 1, "valid claim → 200 and exactly one mail");
+    ok(mails[sent0].to === "unlocker@example.com", "claim normalizes the email before storing/mailing");
+    const mlink = String(mails[sent0].body).match(/token=([0-9a-f]{32})/);
+    ok(!!mlink, "the mail carries a 128-bit token link");
+    ok(c1.headers["access-control-allow-origin"] === "https://paydlux.com", "/claim answers are readable by the paydlux.com page (CORS)");
+    const dup = await CLAIM("unlocker@example.com", "198.51.100.2");
+    ok(dup.status === 200 && mails.length === sent0 + 1, "duplicate claim within 15 min → 200, no second mail");
+    const wrong = await api("/claim/verify?token=" + "0".repeat(32), { headers: { "x-forwarded-for": "198.51.100.2" } });
+    ok(wrong.status === 404, "unknown token → 404 page");
+    const v = await api("/claim/verify?token=" + mlink![1], { headers: { "x-forwarded-for": "198.51.100.5" } });
+    ok(v.status === 200, "the one click verifies the email and unlocks the clicking device");
+    const fourth = await FREE("198.51.100.2");
+    ok(fourth.status === 200, "the device that ASKED (different IP than the clicker) is unlocked too — cellular click vs Wi-Fi use");
+    const clickDevice = await FREE("198.51.100.5");
+    ok(clickDevice.status === 200, "the clicking device gets checks on its own quota as well");
+    const v2 = await api("/claim/verify?token=" + mlink![1], { headers: { "x-forwarded-for": "198.51.100.2" } });
+    ok(v2.status === 410, "link is single-use → second click 410");
+    await FREE("198.51.100.2"); await FREE("198.51.100.2"); await FREE("198.51.100.2"); await FREE("198.51.100.2");
+    const over8 = await FREE("198.51.100.2");
+    ok(over8.status === 429 && String(over8.json?.limit).includes("8"), "unlock lifts the cap 3 → 8, and no further");
+    const freshIp = await FREE("198.51.100.9");
+    ok(freshIp.status === 200 && freshIp.json?.data, "another device is on its own quota — unlocks are device-bound");
+    ok(await CLAIM("two@example.com", "198.51.100.2").then((x) => x.status === 200) && await CLAIM("three@example.com", "198.51.100.2").then((x) => x.status === 200), "per-IP claim budget allows the honest three");
+    const c4 = await CLAIM("four@example.com", "198.51.100.2");
+    ok(c4.status === 429 && c4.json?.error === "claim_limit_exceeded", "4th claim link from one IP in a day → 429 (list-building bounded too)");
+    const st = await api("/stats");
+    const cl: any = (st.json as any).claims;
+    ok(cl && cl.links_sent >= 3 && cl.verified >= 1 && cl.active_unlocks >= 1, "/stats publishes claim aggregates");
+    ok(!JSON.stringify(st.json).includes("unlocker@") && !JSON.stringify(st.json).includes("example.com"), "/stats leaks no emails");
+    const onDisk = JSON.parse(fs.readFileSync(CLAIMS_FILE, "utf8"));
+    ok(Array.isArray(onDisk) && onDisk.some((x: any) => x.status === "verified"), "claims persist to disk (restart-proof)");
+    const evts = fs.readFileSync(FUNNEL_FILE.replace(/[^/]+$/, "check-funnel-events.jsonl"), "utf8");
+    ok(/"e":"claim_sent"/.test(evts) && /"e":"claim_verified"/.test(evts), "funnel event log sees claim_sent and claim_verified");
+    ok(!evts.includes("unlocker@") && evts.includes("198.51.100.2") === false, "events carry hashed emails and hashed IPs, never raw");
   }
 
   console.log("door subscriptions (launch slots enforced by the order, not the page):");
