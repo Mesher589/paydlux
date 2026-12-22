@@ -181,6 +181,9 @@ Add it to the client the same way you add any stdio server:
 | `paydlux_payment_status` | has the human decided yet |
 | `paydlux_recent_payments` | the last payments in/out, with transaction hashes an explorer can check |
 | `paydlux_escrow_status` / `paydlux_pending_escrows` | what is locked in escrow, and who can still take it back |
+| `paydlux_escrow_create` | lock the buyer account's money to an order id; budget, ceiling and release window enforced before anything is submitted, same order id never double-locked |
+| `paydlux_escrow_release` | after the timer: builds the vault's claim, agent-key half-signed — a human's second signature completes it, by design |
+| `paydlux_escrow_refund` | before the timer: the buyer takes the money back |
 
 Two prompt templates come with it — the order of the calls, not just the calls:
 `paydlux_budget_review` (what may I still spend today, in plain numbers) and
@@ -198,10 +201,14 @@ Two things this server deliberately cannot do:
   by other users, the server refuses to start until you `chmod 600` it, and no
   tool result will ever print a secret seed.
 
-Run it with `--read-only` and the two tools that touch money disappear from the
+Run it with `--read-only` and every tool that touches money disappears from the
 tool listing entirely — useful for an agent that should report on spend but not
-cause any. `npx tsx stellar/mcp-check.ts` drives the server with a real MCP
-client and asserts all of the above (20 checks, testnet).
+cause any. Run it with `--demo` and the server boots on a throwaway testnet
+fixture it generated itself: payments stay hidden, and the whole escrow loop —
+lock, list, refund — runs end-to-end with friendbot XLM, so a stranger can
+finish the advertised workflow with zero setup and zero real value at stake.
+`npx tsx stellar/mcp-check.ts` drives the server with a real MCP client,
+including that loop, and asserts all of the above (testnet).
 
 Product page, pricing and the hosted demo: **[https://paydlux.com](https://paydlux.com)**.
 

@@ -24,12 +24,16 @@ const HORIZON = "https://horizon-testnet.stellar.org";
  * or can be, real money. This is what --demo boots on, so a directory sandbox
  * or a curious stranger can run the server before anyone owns a vault.
  */
-export async function buildFixtureVault(file: string): Promise<string> {
+export async function buildFixtureVault(file: string): Promise<{ vault: string; buyerSecret: string }> {
   const vault = Keypair.random();
   const principal = Keypair.random();
   const approver = Keypair.random();
   const agent = Keypair.random();
   const payee = Keypair.random();
+  // The buyer: a plain funded account, not a vault. --demo opens the TESTNET
+  // escrow tools with this key handed to the server env, so a stranger can
+  // lock and refund testnet money end-to-end without ever holding a secret.
+  const buyer = Keypair.random();
 
   writeFileSync(file, JSON.stringify({
     network: "testnet",
@@ -49,6 +53,7 @@ export async function buildFixtureVault(file: string): Promise<string> {
   // low threshold 2 — money moves only with the human AND the designated
   // principal together, which is exactly what paydlux_status reports.
   await fetch(`https://friendbot.stellar.org?addr=${encodeURIComponent(vault.publicKey())}`);
+  await fetch(`https://friendbot.stellar.org?addr=${encodeURIComponent(buyer.publicKey())}`);
 
   const server = new Horizon.Server(HORIZON, { allowHttp: false });
   const fa = await server.loadAccount(vault.publicKey());
@@ -74,7 +79,7 @@ export async function buildFixtureVault(file: string): Promise<string> {
     console.error("fixture: set-options failed:", JSON.stringify(e?.response?.data?.extras ?? e?.response?.data ?? String(e)).slice(0, 600));
     process.exit(1);
   }
-  return vault.publicKey();
+  return { vault: vault.publicKey(), buyerSecret: buyer.secret() };
 }
 
 // Run only when this file is the entry point (realpath discipline, as in mcp.ts):

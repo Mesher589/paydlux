@@ -3,7 +3,7 @@
 // something and a human has to approve the money.
 //
 //   npx -y @paydlux/agent mcp --file paydlux-mainnet.json
-//   npx -y @paydlux/agent mcp --demo    # look around: throwaway TESTNET vault, forced read-only
+//   npx -y @paydlux/agent mcp --demo    # look around: throwaway TESTNET vault; escrow loop runnable, payments hidden
 //
 // This is the BUYER side of the protocol, and it is deliberately narrow. The
 // only signing key this process ever loads is the agent key: one of two signers
@@ -34,7 +34,7 @@ import { PolicyEngine, ReservationBook, type Policy } from "./policy.ts";
 import { PaymentStore, IdempotencyConflict, deriveIdemKey, reconcileStore } from "./payment-store.ts";
 import { audit, auditFor } from "./audit.ts";
 import { stopActive } from "./stop.ts";
-import { readEscrow, escrowOutcome, pendingEscrows } from "./escrow.ts";
+import { createEscrow, readEscrow, escrowOutcome, pendingEscrows, refundEscrow, prepareEscrowRelease } from "./escrow.ts";
 
 const HOME = "https://paydlux.com";
 
@@ -49,6 +49,9 @@ type Cfg = {
   policy: Partial<Policy>;
   /** the only secret this process holds. One of two vault signers. */
   agentSeed: string;
+  /** true only when --demo GENERATED the fixture vault for this process;
+   *  opens the TESTNET escrow tools (rehearsal money, never real value). */
+  demoEscrow?: boolean;
   principalPub: string;
   approverPub?: string;
   agentPub: string;
@@ -481,7 +484,11 @@ export function buildServer(cfg: Cfg): McpServer {
         "cannot release funds alone. Read paydlux_payment_rules before buying, check",
         "paydlux_check_payment for the specific amount, then paydlux_buy. If a buy",
         "returns needs_approval, tell the human and poll paydlux_payment_status — do not",
-        `retry the purchase, and do not open the desk link yourself. ${HOME}`,
+        "retry the purchase, and do not open the desk link yourself. For deals without",
+        "a 402 endpoint, paydlux_escrow_create locks the buyer's money to an order id;",
+        "paydlux_pending_escrows lists them, paydlux_escrow_release prepares the vault's",
+        "claim after the timer (a human co-signs — that is the product), and",
+        `paydlux_escrow_refund gives the buyer their money back before it. ${HOME}`,
       ].join("\n"),
     },
   );
@@ -871,6 +878,234 @@ export function buildServer(cfg: Cfg): McpServer {
     });
   }
 
+  // ------------------------------------------------------------- escrow tools
+  //
+  // Glama's coherence review said it plainly (Dec 2026): the server advertises
+  // spend-limited escrows but gave an agent no way to MAKE one — the workflow
+  // dead-ended at inspection. These three close it: create (buyer locks money
+  // to an order id), release (the vault claims after the timer — under 2-of-2,
+  // which is the product, not a missing feature), refund (the buyer takes the
+  // money back before the timer).
+  //
+  // Where they surface is deliberate:
+  //   * full build (operator's own vault): all three, real money, buyer key
+  //     from PAYDLUX_BUYER_SECRET out of band.
+  //   * --demo (directory sandbox, the tour): all three run against the
+  //     throwaway TESTNET fixture — fresh friendbot-funded keys the server
+  //     generated at boot — so a stranger can complete the whole loop,
+  //     lock and refund with testnet money, while release stays visibly
+  //     half-signed: the human co-sign is the product, demo or not.
+  //   * --read-only (the operator said "no money"): none of them. A money
+  //     tool touching real value is never listed where it cannot be used
+  //     with consent of the person who configured the process.
+  if (!cfg.readOnly || cfg.demoEscrow) {
+
+  server.registerTool("paydlux_escrow_create", {
+    title: "Lock money in escrow for an order",
+    description:
+      "Buyer side: locks money from the BUYER account (PAYDLUX_BUYER_SECRET env — the key " +
+      "never passes through this tool) into a Stellar claimable-balance escrow for a named " +
+      "order. The order id goes into the creating transaction's memo: it is how both sides " +
+      "match money to a deal, so reuse it verbatim. Until release_at passes only the buyer " +
+      "can take the money back (paydlux_escrow_refund); after it, only the vault can claim " +
+      "(paydlux_escrow_release). The vault's daily budget, escrow ceiling and release window " +
+      "are enforced HERE, before anything is submitted; an order id that is already pending " +
+      "is reported back, never double-locked.",
+    inputSchema: {
+      order_id: z.string().min(3).max(90).describe("agreed order id — written into the transaction memo; both sides match on it"),
+      amount: z.string().max(20).describe(`amount in ${cfg.token.code} (human units, up to 7 decimals), e.g. "2.0000000"`),
+      hold_minutes: z.number().int().min(1).max(7 * 24 * 60).optional().describe("how long only the buyer can refund; 60 unless set"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async ({ order_id, amount, hold_minutes }) => {
+    const st = stopActive(cfg.stopFile);
+    if (st) return text({ ok: false, error: `emergency_stop: ${st.reason}` });
+    const buyerSecret = process.env.PAYDLUX_BUYER_SECRET;
+    if (!buyerSecret)
+      return text({ ok: false, error: "escrows are funded by the buyer account — set PAYDLUX_BUYER_SECRET for this process (out of band, like the vault key). This tool never accepts a key as an argument." });
+    if (!/^\d+(\.\d{1,7})?$/.test(amount)) return text({ ok: false, error: `amount must be plain decimal, up to 7 decimals (got ${JSON.stringify(amount.slice(0, 20))})` });
+    const num = Number(amount);
+    if (!(num > 0)) return text({ ok: false, error: "amount must be greater than zero" });
+    const secs = (hold_minutes ?? 60) * 60;
+    // The vault object doubles as the asset authority: an escrow to this
+    // vault's token is the only thing its claim can actually land.
+    const v = await vault(cfg);
+
+    // The escrow policy the 402 path enforces, enforced here too: an agent
+    // that skips the endpoint must not get a wider ceiling.
+    const ePolicy = {
+      maxAmount: cfg.policy.escrow?.maxAmount ?? policy.policy.maxPerPayment,
+      allowedVaults: cfg.policy.escrow?.allowedVaults ?? (cfg.policy.allowlist?.length ? cfg.policy.allowlist : undefined),
+      allowedAssets: cfg.policy.escrow?.allowedAssets,
+      minReleaseSeconds: cfg.policy.escrow?.minReleaseSeconds,
+      maxReleaseSeconds: cfg.policy.escrow?.maxReleaseSeconds,
+    };
+    if (ePolicy.maxAmount != null && num > ePolicy.maxAmount)
+      return text({ ok: false, error: `escrow_ceiling: ${amount} ${cfg.token.code} exceeds the per-escrow ceiling of ${ePolicy.maxAmount}` });
+    if (ePolicy.allowedVaults && !ePolicy.allowedVaults.includes(cfg.vault))
+      return text({ ok: false, error: `vault ${cfg.vault} is not in the allowed vaults for escrow` });
+    const assetStr = v.token.getAssetType() === "native" ? "XLM" : v.token.toString();
+    if (ePolicy.allowedAssets && !ePolicy.allowedAssets.some((a) => a.toUpperCase() === assetStr.toUpperCase()))
+      return text({ ok: false, error: `asset ${assetStr} is not in the allowed escrow assets (${ePolicy.allowedAssets.join(", ")})` });
+    if (ePolicy.minReleaseSeconds != null && secs < ePolicy.minReleaseSeconds)
+      return text({ ok: false, error: `hold too short: policy requires at least ${Math.ceil(ePolicy.minReleaseSeconds / 60)} minutes` });
+    if (ePolicy.maxReleaseSeconds != null && secs > ePolicy.maxReleaseSeconds)
+      return text({ ok: false, error: `hold too long: policy allows at most ${Math.floor(ePolicy.maxReleaseSeconds / 60)} minutes` });
+
+    const buyerKey = Keypair.fromSecret(buyerSecret);
+
+    // Same memo = same deal. The ledger has no idempotency for claimable
+    // balances, so the pre-check plus the post-failure re-check below are
+    // what keep a retry from double-locking the money.
+    const findPending = async () =>
+      (await pendingEscrows(cfg.network, cfg.vault)).filter((e) => e.memo === order_id);
+    let existing: Awaited<ReturnType<typeof findPending>> = [];
+    try { existing = await findPending(); } catch { /* Horizon hiccup: create surfaces real errors */ }
+    if (existing.length) {
+      const dup = existing[0];
+      return text({ ok: true, duplicate: true, escrow_id: dup.balanceId, order_id, amount: dup.amount, asset: dup.asset,
+        release_at: new Date(dup.releaseAt * 1000).toISOString(),
+        note: "this order id already has money locked to it — the existing escrow is reported, nothing was created" });
+    }
+
+    // Daily budget: the buyer's account funds the lock, so BOTH this vault's
+    // confirmed spend today and the buyer's (payments + escrow creates)
+    // count — exactly the accounting paydlux_buy's authorize step uses.
+    const spent = await spentTodayFor(cfg.network, v.address, v.token, { includeEscrowCreates: true });
+    let buyerSpent = 0;
+    try {
+      if (buyerKey.publicKey() !== v.address)
+        buyerSpent = (await spentTodayFor(cfg.network, buyerKey.publicKey(), v.token, { includeEscrowCreates: true })).total;
+    } catch { /* unknown buyer history: ledger seeding above still guards */ }
+    policy.seedFromLedger(spent.total + buyerSpent);
+    const verdict = policy.check({ amount: num, payee: v.address });
+    if (!verdict.ok)
+      return text({ ok: false, error: `${(verdict as any).rule}: ${(verdict as any).detail}` });
+    const room = policy.policy.dailyBudget - (spent.total + buyerSpent);
+    const held = book.tryReserve(v.address, num, room);
+    if (held === null)
+      return text({ ok: false, error: `daily_budget: ${num} would exceed today's remaining ${Math.max(0, room - book.reserved(v.address)).toFixed(2)} once in-flight holds (${book.reserved(v.address).toFixed(2)}) are counted` });
+
+    try {
+      const { escrow, txHash } = await createEscrow(cfg.network, {
+        orderId: order_id, asset: v.token, amount, buyer: buyerKey.publicKey(),
+        vault: cfg.vault, releaseAt: Math.floor(Date.now() / 1000) + secs,
+      }, buyerKey);
+      // Confirmed on the ledger: spentTodayFor(includeEscrowCreates) counts
+      // the lock from now on, so the in-flight hold can go.
+      book.release(held);
+      audit("escrow.create", { order: order_id.slice(0, 40), amount, asset: assetStr, buyer: buyerKey.publicKey(), vault: cfg.vault });
+      return text({ ok: true, escrow_id: escrow.balanceId, order_id, amount: escrow.amount,
+        asset: escrow.asset, buyer: escrow.buyer, vault: cfg.vault,
+        release_at: new Date(escrow.releaseAt * 1000).toISOString(), tx: txHash,
+        next: "give the seller the order id; after release_at only the vault can claim (paydlux_escrow_release), before it only the buyer can refund (paydlux_escrow_refund)" });
+    } catch (e) {
+      book.release(held);
+      // An ambiguous failure may have landed anyway. If the memo is on the
+      // ledger now, report the escrow rather than claim a failure the buyer
+      // would "retry" into a double lock.
+      let landed: Awaited<ReturnType<typeof findPending>> = [];
+      try { landed = await findPending(); } catch { /* report the original error */ }
+      if (landed.length) {
+        const rec = landed[0];
+        audit("escrow.create_recovered", { order: order_id.slice(0, 40), balance: rec.balanceId });
+        return text({ ok: true, recovered: true, escrow_id: rec.balanceId, order_id, amount: rec.amount, asset: rec.asset,
+          release_at: new Date(rec.releaseAt * 1000).toISOString(),
+          note: "the submission reported an error, but the escrow IS on the ledger — do not retry it" });
+      }
+      return text({ ok: false, error: (e as Error).message });
+    }
+  });
+
+  server.registerTool("paydlux_escrow_release", {
+    title: "Prepare the vault's claim on a due escrow",
+    description:
+      "Vault side, after the timer: finds the escrow by order id (memo) or escrow id, " +
+      "refuses while the release timer still runs, and builds the claim signed with the " +
+      "agent key. The vault's threshold is 2-of-2: the human approver's key signs the " +
+      "second half, so this tool ENDS at a challenge — it hands back what to verify " +
+      "(did you actually deliver this order?) and what the human does next (approve on " +
+      "the approval desk, or with the approver key). Not automating that last signature " +
+      "is the product working, not a missing feature.",
+    inputSchema: {
+      order: z.string().min(3).max(90).describe("the order id (memo), or the hex escrow id"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async ({ order }) => {
+    let escrows: Awaited<ReturnType<typeof pendingEscrows>>;
+    try { escrows = await pendingEscrows(cfg.network, cfg.vault); }
+    catch (e) { return text({ ok: false, error: (e as Error).message }); }
+    const hits = escrows.filter((e) => e.memo === order || e.balanceId === order);
+    if (!hits.length)
+      return text({ ok: false, error: `no pending escrow matches ${JSON.stringify(order.slice(0, 40))} — already claimed or refunded? paydlux_pending_escrows lists what is waiting` });
+    if (hits.length > 1)
+      return text({ ok: false, error: `${hits.length} pending escrows match that id — release one at a time by its escrow id` });
+    const hit = hits[0];
+    const now = Math.floor(Date.now() / 1000);
+    if (now < hit.releaseAt)
+      return text({ ok: false, error: `release timer still running — ${Math.ceil((hit.releaseAt - now) / 60)} more minute(s). Until it passes, only the buyer can move this money (refund).` });
+    try {
+      const agent = Keypair.fromSecret(cfg.agentSeed);
+      const challenge = await prepareEscrowRelease(cfg.network, hit.balanceId, cfg.vault, agent);
+      audit("escrow.release_prepared", { order: hit.memo.slice(0, 40), balance: hit.balanceId, amount: hit.amount });
+      return text({ ok: true, escrow_id: hit.balanceId, order_id: hit.memo, amount: hit.amount, asset: hit.asset,
+        // Rendered from the ledger-side escrow fields + the challenge hash,
+        // not describeChallenge (which renders payments only — a claim op
+        // would be refused). The challenge was built in this process from
+        // the ledger read below, so its numbers are ours, not a claim.
+        challenge: [
+          `claim     ${hit.amount} ${hit.asset === "native" ? "XLM" : hit.asset.split(":")[0]} from escrow ${hit.balanceId.slice(0, 16)}…`,
+          `to vault  ${cfg.vault}`,
+          `order     ${hit.memo} (release timer passed)`,
+          `network   ${cfg.network}`,
+          `signs     ${challenge.hash.slice(0, 16)}… — agent key already on it, awaiting the approver's second signature`,
+        ].join("\n"),
+        note: "the claim is built and half-signed by the agent key. Show the challenge lines to the human: they approve ONLY IF YOU DELIVERED this order — a completed claim moves real money with no undo. The second signature (the approver's phone) closes it; that human step is the safety the vault exists to enforce." });
+    } catch (e) {
+      return text({ ok: false, error: (e as Error).message });
+    }
+  });
+
+  server.registerTool("paydlux_escrow_refund", {
+    title: "Take back escrow money before the timer",
+    description:
+      "Buyer side, before the timer: returns the money in an escrow to the buyer account. " +
+      "Needs PAYDLUX_BUYER_SECRET (the buyer's key, supplied out of band — never as an " +
+      "argument). Only the buyer who funded the escrow can refund, and only until " +
+      "release_at passes; after that the money belongs to the deal, not to either side's " +
+      "unilateral reach. Accepts the escrow id, or an order id (memo) resolved through " +
+      "this vault's pending list.",
+    inputSchema: {
+      escrow_id: z.string().min(3).max(90).describe("the escrow id, or the order id (memo) this vault holds pending"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async ({ escrow_id }) => {
+    const buyerSecret = process.env.PAYDLUX_BUYER_SECRET;
+    if (!buyerSecret)
+      return text({ ok: false, error: "a refund moves the buyer's money, so it needs the buyer's key: PAYDLUX_BUYER_SECRET for this process. Never as an argument." });
+    let id = escrow_id;
+    if (!/^[0-9a-f]{64,}$/i.test(id)) {
+      // not an escrow id: treat as an order id, resolve through the vault's list
+      let escrows: Awaited<ReturnType<typeof pendingEscrows>>;
+      try { escrows = await pendingEscrows(cfg.network, cfg.vault); }
+      catch (e) { return text({ ok: false, error: (e as Error).message }); }
+      const hits = escrows.filter((e) => e.memo === escrow_id);
+      if (hits.length !== 1)
+        return text({ ok: false, error: hits.length
+          ? `${hits.length} pending escrows match order ${JSON.stringify(escrow_id.slice(0, 40))} — refund by its escrow id`
+          : `no pending escrow matches ${JSON.stringify(escrow_id.slice(0, 40))} (or it is gone — claimed/refunded)` });
+      id = hits[0].balanceId;
+    }
+    try {
+      const res = await refundEscrow(cfg.network, id, Keypair.fromSecret(buyerSecret));
+      audit("escrow.refunded", { balance: id });
+      return text({ ok: true, refunded: id, tx: res.txHash, note: "the money is back on the buyer account; the escrow no longer exists" });
+    } catch (e) {
+      return text({ ok: false, error: (e as Error).message });
+    }
+  });
+  }
+
   // ------------------------------------------------------------ prompt templates
   //
   // A tool says what an agent may do; a prompt says in which order, which is
@@ -980,16 +1215,24 @@ export async function start() {
   // anyone owns a vault — without --demo that same boot dies on "no vault
   // file", which makes us invisible everywhere tools get health-checked.
   // What it loads is a fresh fixture: random keys generated now, testnet
-  // funds from friendbot, the same builder CI pins. Read-only is FORCED, so
-  // no tool in this process can touch money, fixture or otherwise. An
+  // funds from friendbot, the same builder CI pins. Payments (buy, payment
+  // status) stay FORCED off; the escrow tools open on the fixture so the
+  // advertised loop is actually completable in a sandbox — with testnet
+  // money only. An
   // explicit --file (or PAYDLUX_VAULT_FILE) always wins — demo fills the
   // absence of a vault, it never replaces a configured one.
+  let demoTmp: string | null = null;
   if (flag("demo") && !arg("file") && !process.env.PAYDLUX_VAULT_FILE) {
-    const tmp = join(tmpdir(), `paydlux-demo-${process.pid}.json`);
+    demoTmp = join(tmpdir(), `paydlux-demo-${process.pid}.json`);
+    const tmp = demoTmp;
     console.error("paydlux mcp: DEMO mode — generating a throwaway TESTNET vault (fresh random keys, no real money)...");
     try {
-      const addr = await buildFixtureVault(tmp);
-      console.error(`paydlux mcp: demo vault ${addr} on testnet — read-only forced for this session.`);
+      const fx = await buildFixtureVault(tmp);
+      // The fixture buyer key goes into THIS process's env: a throwaway
+      // secret for throwaway money, so a directory sandbox can run the whole
+      // escrow loop — lock, list, refund — with friendbot XLM, zero setup.
+      process.env.PAYDLUX_BUYER_SECRET ??= fx.buyerSecret;
+      console.error(`paydlux mcp: demo vault ${fx.vault} on testnet — payments stay hidden; TESTNET escrow tools are live for rehearsal.`);
     } catch (e) {
       console.error(`paydlux mcp: demo vault generation failed (${(e as Error).message}) — is testnet Horizon reachable? Refusing to start.`);
       process.exit(1);
@@ -999,6 +1242,9 @@ export async function start() {
   }
   const file = resolve(process.cwd(), arg("file") ?? process.env.PAYDLUX_VAULT_FILE ?? "paydlux-vault.json");
   const cfg = load(file);
+  // demoEscrow is set ONLY for the vault file this process generated itself
+  // minutes ago — never for an operator's --file, never for --read-only.
+  if (demoTmp) cfg.demoEscrow = true;
   // P1.3: if the config names no stop file, its default sits NEXT TO the
   // state DB (or the vault config) — a path an operator can touch(1) into
   // existence without editing anything the buying process reads or writes.

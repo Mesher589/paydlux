@@ -94,6 +94,7 @@ const want = [
   "paydlux_status", "paydlux_payment_rules", "paydlux_check_payment",
   "paydlux_recent_payments", "paydlux_escrow_status", "paydlux_pending_escrows",
   "paydlux_buy", "paydlux_payment_status",
+  "paydlux_escrow_create", "paydlux_escrow_release", "paydlux_escrow_refund",
 ];
 ok("all tools listed", want.every((n) => names.includes(n)), names.join(", "));
 ok("every tool has a description", tools.tools.every((t: any) => (t.description ?? "").length > 40),
@@ -108,6 +109,14 @@ ok("paydlux_buy is annotated destructive", buyTool?.annotations?.destructiveHint
   JSON.stringify(buyTool?.annotations ?? {}));
 ok("paydlux_buy is not marked read-only", buyTool?.annotations?.readOnlyHint === false,
   JSON.stringify(buyTool?.annotations ?? {}));
+// The escrow tools move money too — same annotation law (PDX-09), and the
+// dead-end fix (Dec 2026): a stranger's review said the advertised escrow
+// workflow had no way to complete; these three are the completion, and they
+// must stay listed-with-teeth only when money CAN move.
+for (const tName of ["paydlux_escrow_create", "paydlux_escrow_release", "paydlux_escrow_refund"]) {
+  const t = tools.tools.find((x: any) => x.name === tName);
+  ok(`${tName} is annotated destructive`, t?.annotations?.destructiveHint === true, JSON.stringify(t?.annotations ?? {}));
+}
 
 // 2b. Prompts: not only what an agent may call, but the order it should call in.
 const prompts: any = await client.listPrompts();
@@ -175,6 +184,8 @@ const ro = connect(["--file", VAULT_FILE, "--read-only"]);
 await (ro as any).ready;
 const roNames: string[] = (await ro.listTools()).tools.map((t: any) => t.name);
 ok("--read-only drops paydlux_buy", !roNames.includes("paydlux_buy"), roNames.join(", "));
+ok("--read-only drops the escrow tools too (only --demo opens them, on fixture money)",
+  !["paydlux_escrow_create", "paydlux_escrow_release", "paydlux_escrow_refund"].some((n) => roNames.includes(n)), roNames.join(", "));
 ok("--read-only keeps the reading tools", roNames.includes("paydlux_payment_rules"), roNames.join(", "));
 const roPrompts: string[] = (await ro.listPrompts()).prompts.map((p: any) => p.name);
 ok("--read-only drops the buying prompt too", !roPrompts.includes("paydlux_buy_safely"), roPrompts.join(", "));
@@ -276,7 +287,23 @@ await (demo as any).ready;
 const demoTools: any = await demo.listTools();
 const demoNames: string[] = demoTools.tools.map((t: any) => t.name);
 ok("--demo lists the reading tools to a stranger", demoNames.includes("paydlux_status") && demoNames.includes("paydlux_payment_rules"), demoNames.join(", "));
-ok("--demo never lists a money tool", !demoNames.includes("paydlux_buy"), demoNames.join(", "));
+ok("--demo never lists a payment tool", !["paydlux_buy", "paydlux_payment_status"].some((n) => demoNames.includes(n)), demoNames.join(", "));
+ok("--demo lists the escrow loop (TESTNET fixture money only)",
+  ["paydlux_escrow_create", "paydlux_escrow_release", "paydlux_escrow_refund"].every((n) => demoNames.includes(n)), demoNames.join(", "));
+// End-to-end rehearsal of the exact loop a stranger's review said was a
+// dead end — create, dedupe, refuse-early, refund — driven through the real
+// MCP surface against the throwaway fixture. Testnet XLM; no setup.
+{
+  const orderId = `demo_${Date.now()}`;
+  const made = await call(demo, "paydlux_escrow_create", { order_id: orderId, amount: "2", hold_minutes: 30 });
+  ok("demo escrow_create locks testnet money", !made.isError && made.json?.ok === true && typeof made.json?.escrow_id === "string" && !/S[A-Z2-7]{50,}/.test(made.raw), made.raw.slice(0, 240));
+  const dup = await call(demo, "paydlux_escrow_create", { order_id: orderId, amount: "2", hold_minutes: 30 });
+  ok("demo escrow_create never double-locks the same order", dup.json?.duplicate === true && dup.json?.escrow_id === made.json?.escrow_id, dup.raw.slice(0, 240));
+  const early = await call(demo, "paydlux_escrow_release", { order: orderId });
+  ok("demo escrow_release refuses while the timer runs", early.json?.ok !== true && /release timer/.test(early.raw), early.raw.slice(0, 160));
+  const back = await call(demo, "paydlux_escrow_refund", { escrow_id: orderId });
+  ok("demo escrow_refund returns the money to the buyer", !back.isError && back.json?.ok === true && typeof back.json?.tx === "string" && !/S[A-Z2-7]{50,}/.test(back.raw), back.raw.slice(0, 240));
+}
 const demoStatus = await call(demo, "paydlux_status");
 ok("--demo answers status from a live testnet vault", !demoStatus.isError && /testnet|G[A-Z2-7]{40,}/.test(demoStatus.raw), demoStatus.raw.slice(0, 160));
 await (demo as any).close();
