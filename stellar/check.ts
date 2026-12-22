@@ -245,7 +245,7 @@ export function startCheck(cfg: CheckConfig) {
           return { today: l.filter((r: any) => String(r.at).slice(0, 10) === t).length, total: l.length }; })() } : {}),
         waitlist_signups: loadWaitlist(waitlistFile).length,
         docs: "https://paydlux.com/check/",
-      });
+      }, pageCors(req)); // paydlux.com pages read the live free-quota & launch-slot counters
       return;
     }
     // The lead magnet: a quick verdict, free, rate-limited per IP. No claim,

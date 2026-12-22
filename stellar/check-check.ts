@@ -292,6 +292,11 @@ const main = async () => {
     ok(fs.existsSync(DOOR_FILE) && JSON.parse(fs.readFileSync(DOOR_FILE, "utf8")).length === 2, "two subscriptions persisted to disk");
     const statsDoor: any = (await api("/stats")).json;
     ok(statsDoor?.subscriptions?.active_subscriptions === 2 && statsDoor.subscriptions.launch_slots === 2, "/stats now also shows the subscription line");
+    // CORS: paydlux.com pages render live counters from /stats (origin-locked, like /free)
+    const corsOk = await api("/stats", { headers: { origin: "https://paydlux.com" } });
+    ok(corsOk.status === 200 && corsOk.headers["access-control-allow-origin"] === "https://paydlux.com", "/stats sends CORS to paydlux.com");
+    const corsEvil = await api("/stats", { headers: { origin: "https://evil.example" } });
+    ok(corsEvil.status === 200 && corsEvil.headers["access-control-allow-origin"] === undefined, "/stats sends NO CORS to a foreign origin");
     currentAmount = PRICE;
 
     // waitlist capture (the /fixes/ demand test) — file lives next to FUNNEL_FILE
