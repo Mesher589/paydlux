@@ -1,6 +1,7 @@
 # Paydlux — spend-limited payments for AI agents
 
 [![Paydlux MCP server](https://mcprush.com/badge/mesher589/paydlux-mcp/card.svg)](https://mcprush.com/to/mesher589/paydlux-mcp?ref=badge)
+[![Paydlux — spend-limited payments for AI agents MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/Mesher589/paydlux/badges/score.svg)](https://glama.ai/mcp/servers/Mesher589/paydlux)
 
 AI agents are starting to buy things (APIs, data, compute) over HTTP with
 stablecoin payments ([x402](https://x402.org)). Today an agent gets a raw
